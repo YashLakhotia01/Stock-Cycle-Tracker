@@ -1116,6 +1116,7 @@ class StockCycleRepository:
                         data_source=str(row["data_source"] or "CACHE"),
                         last_data_refresh=updated_at or datetime.now(timezone.utc),
                         cycle_status=CycleStatus.ACTIVE,
+                        cycle_id=cycle.id,
                         watchlist_id=cycle.watchlist_id,
                         watchlist_name=str(row["watchlist_name"] or "Watchlist 1"),
                         last_touched_ref_high_date=last_touch,
@@ -1128,3 +1129,91 @@ class StockCycleRepository:
                     )
                 results.append((stock, cycle, analysis, updated_at))
             return results
+
+    def update_stock_resolved_tickers(
+        self,
+        updates: Sequence[Tuple[int, Optional[str], Optional[str], str]],
+    ) -> None:
+        """
+        Persists resolved Yahoo tickers on stocks rows so numeric BSE codes (5xxxxx)
+        and plain-name IPOs resolve once and fetch directly on every future sync.
+        Each item is (stock_id, nse_symbol, bse_code, preferred_exchange_value).
+        """
+        if not updates:
+            return
+        now_str = _utc_str()
+        rows = [
+            (nse_sym, bse_code, exch_val, now_str, int(stock_id))
+            for stock_id, nse_sym, bse_code, exch_val in updates
+        ]
+        with self.db.get_connection() as conn:
+            cur = conn.cursor()
+            cur.executemany(
+                """
+                UPDATE stocks
+                SET nse_symbol = COALESCE(?, nse_symbol),
+                    bse_code = COALESCE(?, bse_code),
+                    preferred_exchange = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                rows,
+            )
+            conn.commit()
+
+    def get_cycle_with_stock(
+        self,
+        cycle_id: int,
+        user_id: Optional[int] = None,
+    ) -> Optional[Tuple[Stock, Cycle, str]]:
+        """Fetches a single cycle together with its parent stock and watchlist name."""
+        with self.db.get_connection() as conn:
+            cur = conn.cursor()
+            if user_id is not None:
+                cur.execute(
+                    """
+                    SELECT s.id AS s_id, s.symbol, s.company_name, s.user_display_name,
+                           s.nse_symbol, s.bse_code, s.preferred_exchange,
+                           c.id AS c_id, c.stock_id, c.watchlist_id, c.cycle_number, c.reference_date,
+                           COALESCE(w.name, 'Watchlist 1') AS watchlist_name
+                    FROM cycles c
+                    JOIN stocks s ON c.stock_id = s.id
+                    LEFT JOIN watchlists w ON c.watchlist_id = w.id
+                    WHERE c.id = ? AND s.user_id = ?
+                    """,
+                    (cycle_id, user_id),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT s.id AS s_id, s.symbol, s.company_name, s.user_display_name,
+                           s.nse_symbol, s.bse_code, s.preferred_exchange,
+                           c.id AS c_id, c.stock_id, c.watchlist_id, c.cycle_number, c.reference_date,
+                           COALESCE(w.name, 'Watchlist 1') AS watchlist_name
+                    FROM cycles c
+                    JOIN stocks s ON c.stock_id = s.id
+                    LEFT JOIN watchlists w ON c.watchlist_id = w.id
+                    WHERE c.id = ?
+                    """,
+                    (cycle_id,),
+                )
+            row = cur.fetchone()
+            if not row:
+                return None
+            stock = Stock(
+                id=row["s_id"],
+                symbol=row["symbol"],
+                company_name=row["company_name"],
+                user_display_name=row["user_display_name"],
+                nse_symbol=row["nse_symbol"],
+                bse_code=row["bse_code"],
+                preferred_exchange=ExchangePreference(row["preferred_exchange"] or "NSE"),
+            )
+            cycle = Cycle(
+                id=row["c_id"],
+                stock_id=row["stock_id"],
+                watchlist_id=row["watchlist_id"],
+                cycle_number=row["cycle_number"],
+                reference_date=_to_date(row["reference_date"]),
+            )
+            return stock, cycle, str(row["watchlist_name"] or "Watchlist 1")

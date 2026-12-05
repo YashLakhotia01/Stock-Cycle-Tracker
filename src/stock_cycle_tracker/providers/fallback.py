@@ -45,11 +45,20 @@ class YFinanceFallbackProvider(MarketDataProvider):
         if sym.endswith(".NS") or sym.endswith(".BO"):
             return sym
 
-        if stock.preferred_exchange == ExchangePreference.BSE or stock.bse_code:
+        if stock.nse_symbol:
+            nse = stock.nse_symbol.strip().replace(" ", "").upper()
+            if nse and not nse.isdigit():
+                return f"{nse}.NS"
+
+        if stock.bse_code:
+            bse = stock.bse_code.strip().replace(" ", "").upper()
+            if bse and not bse.isdigit():
+                return f"{bse}.BO"
+
+        if stock.preferred_exchange == ExchangePreference.BSE:
             code = (stock.bse_code or sym).replace(" ", "")
             return f"{code}.BO"
-        nse_sym = (stock.nse_symbol or sym).replace(" ", "")
-        return f"{nse_sym}.NS"
+        return f"{sym}.NS"
 
     def resolve_stock(self, query: str) -> Optional[Stock]:
         q = query.strip().upper().replace(" ", "")

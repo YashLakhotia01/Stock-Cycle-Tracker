@@ -49,17 +49,24 @@ def _format_last_touch(analysis: CycleAnalysis) -> str:
 
 def _analysis_to_dict(analysis: CycleAnalysis) -> dict[str, Any]:
     return {
+        "cycleId": analysis.cycle_id,
         "symbol": analysis.stock_symbol,
         "company": analysis.company_name,
         "cycleNumber": analysis.cycle_number,
         "watchlistId": analysis.watchlist_id,
         "watchlistName": analysis.watchlist_name or "Watchlist 1",
         "researchDate": analysis.original_reference_date.strftime("%d %b %Y"),
+        "researchDateIso": analysis.original_reference_date.isoformat(),
         "resolvedDate": analysis.actual_reference_trading_date.strftime("%d %b %Y"),
+        "resolvedDateIso": analysis.actual_reference_trading_date.isoformat(),
         "recurringDate": analysis.recurring_reference_date.strftime("%d %b"),
+        "calculationDate": analysis.calculation_date.strftime("%d %b %Y"),
         "referenceHigh": _money(analysis.reference_high),
+        "referenceHighNum": round(analysis.reference_high, 2),
         "referenceLow": _money(analysis.reference_low),
+        "referenceLowNum": round(analysis.reference_low, 2),
         "currentPrice": _money(analysis.current_price),
+        "currentPriceNum": round(analysis.current_price, 2),
         "priceType": analysis.price_type.value,
         "change": round(analysis.percentage_change, 2),
         "bucket": analysis.bucket,
@@ -68,6 +75,11 @@ def _analysis_to_dict(analysis: CycleAnalysis) -> dict[str, Any]:
         "cycleEnd": analysis.cycle_end_date.strftime("%d %b %Y"),
         "status": analysis.cycle_status.value,
         "lastTouchedDate": _format_last_touch(analysis),
+        "lastTouchedDateIso": (
+            analysis.last_touched_ref_high_date.isoformat()
+            if analysis.last_touched_ref_high_date is not None
+            else None
+        ),
         "daysSinceTouch": analysis.days_since_ref_high_touch,
         "refHighRetested": analysis.ref_high_retested,
     }
@@ -339,7 +351,9 @@ def _handle_update_cycle(session: rio.Session, payload: dict[str, Any]) -> dict[
         raise ValueError(f"Could not read '{raw_date}'. Use 04-Jun-2024 or 04/06/2024.")
 
     container = ServiceContainer.get()
-    updated = container.cycle_service.update_cycle(cycle_id, parsed, user_id=user.id)
+    updated, analysis = container.cycle_service.update_cycle_and_analyze(
+        cycle_id, parsed, user_id=user.id
+    )
     if updated is None:
         raise ValueError("Cycle not found.")
 
@@ -348,6 +362,8 @@ def _handle_update_cycle(session: rio.Session, payload: dict[str, Any]) -> dict[
         "cycleNumber": updated.cycle_number,
         "watchlistId": updated.watchlist_id,
         "referenceDate": updated.reference_date.strftime("%d %b %Y"),
+        "referenceDateIso": updated.reference_date.isoformat(),
+        "analysis": _analysis_to_dict(analysis) if analysis is not None else None,
     }
 
 
@@ -422,7 +438,22 @@ def _handle_chart(session: rio.Session, payload: dict[str, Any]) -> dict[str, An
 
     stock = detail["stock"]
     analyses = detail.get("analyses", [])
-    ohlc = detail.get("ohlc", [])
+    series_with_dma = detail.get("series_with_dma")
+    if series_with_dma is None:
+        ohlc = detail.get("ohlc", [])
+        series_with_dma = [
+            {
+                "date": bar.date.isoformat(),
+                "open": bar.open,
+                "high": bar.high,
+                "low": bar.low,
+                "close": bar.close,
+                "volume": bar.volume,
+                "dma20": None,
+                "dma50": None,
+            }
+            for bar in ohlc
+        ]
 
     return {
         "symbol": stock.symbol,
@@ -431,17 +462,8 @@ def _handle_chart(session: rio.Session, payload: dict[str, Any]) -> dict[str, An
         "currentPrice": _money(detail.get("current_price", 0.0)),
         "priceType": detail.get("price_type", PriceType.CLOSE).value,
         "analyses": [_analysis_to_dict(a) for a in analyses],
-        "series": [
-            {
-                "date": bar.date.isoformat(),
-                "open": bar.open,
-                "high": bar.high,
-                "low": bar.low,
-                "close": bar.close,
-                "volume": bar.volume,
-            }
-            for bar in ohlc
-        ],
+        "series": series_with_dma,
+        "valuation": detail.get("valuation"),
     }
 
 

@@ -78,6 +78,7 @@ class Cycle:
     """Cycle research date configuration."""
     reference_date: date  # Original user research date (LD)
     stock_id: Optional[int] = None
+    cycle_id: Optional[int] = None
     watchlist_id: Optional[int] = None
     cycle_number: int = 1
     id: Optional[int] = None
@@ -120,6 +121,7 @@ class CycleAnalysis:
     last_data_refresh: datetime = field(default_factory=utc_now)
     is_fallback_or_stale: bool = False
     cycle_status: CycleStatus = CycleStatus.ACTIVE
+    cycle_id: Optional[int] = None
     watchlist_id: Optional[int] = None
     watchlist_name: str = ""
     # Last LD High touch tracking (intraday range + gap-up + gap-down)
