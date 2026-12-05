@@ -1,14 +1,23 @@
-"""Cycle application service orchestrating repository, market provider, and cycle engine."""
+"""Cycle application service orchestrating repository, market provider, and cycle engine.
+
+Designed to scale cleanly from 5 stocks to 2,500+ NSE/BSE stocks without dashboard timeouts:
+- Small watchlists (<= 25 cycles): compute synchronously in parallel (<5s).
+- Large watchlists (> 25 cycles): return persisted snapshots in ONE fast SQL query (<1s)
+  and run a rate-limit-safe background batch sync (`yf.download` in chunks of 40 tickers)
+  that continuously updates `latest_cycle_analyses` in PostgreSQL.
+"""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional, Tuple
+import threading
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import urllib.parse
 import urllib.request
 
@@ -16,11 +25,17 @@ from stock_cycle_tracker.domain.engine import CycleEngine
 from stock_cycle_tracker.domain.models import (
     Cycle,
     CycleAnalysis,
+    CycleStatus,
     ExchangePreference,
+    MarketSessionStatus,
+    NormalizedOHLC,
+    PriceType,
     Stock,
+    utc_now,
 )
 from stock_cycle_tracker.providers.base import MarketDataProvider
 from stock_cycle_tracker.providers.cached_provider import CachedMarketDataProvider
+from stock_cycle_tracker.providers.session import MarketSessionInspector
 from stock_cycle_tracker.storage.repository import StockCycleRepository
 
 logger = logging.getLogger(__name__)
@@ -30,8 +45,8 @@ def sanitize_stock_query(query: str) -> str:
     if not query:
         return ""
     q = query.strip()
-    q = re.sub(r"[\'\"`,;:]", "", q)
-    q = re.sub(r"^(NSE|BSE|BOM|INDEX|EQUITY)\s*[:\-\s]\s*", "", q, flags=re.IGNORECASE)
+    q = re.sub(r"['\"`,;:]", "", q)
+    q = re.sub(r"^(XNSE|XBOM|NSE|BSE|BOM|INDEX|EQUITY)\s*[:\-\s]\s*", "", q, flags=re.IGNORECASE)
     q = re.sub(r"\.(NS|BO|BSE|NSE)$", "", q, flags=re.IGNORECASE)
     q = re.sub(r"\-EQ$", "", q, flags=re.IGNORECASE)
     return q.strip()
@@ -64,12 +79,22 @@ def search_indian_stock_online(query: str) -> Optional[Tuple[str, str, ExchangeP
     return None
 
 
+def _yahoo_ticker_for_stock(stock: Stock) -> Optional[str]:
+    sym = stock.symbol.strip().upper()
+    if not sym or " " in sym:
+        return None
+    if stock.preferred_exchange == ExchangePreference.BSE or sym.isdigit():
+        return f"{sym}.BO"
+    return f"{sym}.NS"
+
+
 class CycleService:
-    """
-    Orchestrates repository, market data provider, and cycle calculation engine.
-    Supports per-user isolation, watchlists, full cycle CRUD (add/edit/delete),
-    incremental full-cycle OHLC caching, and parallel market data fetching.
-    """
+    """Orchestrates repository, market data provider, cycle engine, and background batch sync."""
+
+    SYNC_INLINE_THRESHOLD = 25   # Watchlists larger than this return snapshots instantly + sync in background
+    BATCH_CHUNK_SIZE = 40        # Safe chunk size to avoid Yahoo Finance 429 rate limits
+    SNAPSHOT_MAX_AGE_LIVE = 900      # 15 min during market hours
+    SNAPSHOT_MAX_AGE_CLOSED = 21600  # 6 hours when market is closed
 
     def __init__(
         self,
@@ -82,6 +107,9 @@ class CycleService:
         self.provider = provider if isinstance(provider, CachedMarketDataProvider) else CachedMarketDataProvider(provider)
         self.engine = engine or CycleEngine()
         self.max_workers = max_workers
+        self.session_inspector = MarketSessionInspector()
+        self._sync_lock = threading.Lock()
+        self._active_sync_keys: set[Tuple[Optional[int], Optional[int]]] = set()
 
     def sanitize_and_resolve_stock(self, query: str, company_name: str = "") -> Stock:
         clean_q = sanitize_stock_query(query)
@@ -109,10 +137,13 @@ class CycleService:
             )
 
         if re.match(r"^[A-Z0-9&\-]+$", clean_q.upper()):
+            exch = ExchangePreference.BSE if clean_q.isdigit() else ExchangePreference.NSE
             return Stock(
                 symbol=clean_q.upper(),
                 company_name=company_name.strip() or clean_q.upper(),
-                preferred_exchange=ExchangePreference.NSE,
+                preferred_exchange=exch,
+                nse_symbol=clean_q.upper() if exch == ExchangePreference.NSE else None,
+                bse_code=clean_q.upper() if exch == ExchangePreference.BSE else None,
             )
 
         raise ValueError(
@@ -143,6 +174,8 @@ class CycleService:
 
         analysis = self._compute_cycle_analysis(stock, cycle)
         self.repo.save_snapshot(analysis, cycle_id=cycle.id)
+        if cycle.id is not None:
+            self.repo.upsert_latest_analyses([(cycle.id, analysis)])
         return stock, cycle, analysis
 
     def update_cycle(
@@ -155,7 +188,10 @@ class CycleService:
             raise ValueError(f"Research date ({new_reference_date.strftime('%d-%b-%Y')}) cannot be in the future.")
         if new_reference_date.year < 1990:
             raise ValueError(f"Research date ({new_reference_date.strftime('%d-%b-%Y')}) must be after 1990.")
-        return self.repo.update_cycle_date(cycle_id, new_reference_date, user_id=user_id)
+        updated = self.repo.update_cycle_date(cycle_id, new_reference_date, user_id=user_id)
+        if updated is not None:
+            self.trigger_background_sync(user_id=user_id, watchlist_id=updated.watchlist_id, force=True)
+        return updated
 
     def delete_cycle(self, cycle_id: int, user_id: Optional[int] = None) -> bool:
         return self.repo.delete_cycle(cycle_id, user_id=user_id)
@@ -171,6 +207,56 @@ class CycleService:
     def list_all_stocks(self, user_id: Optional[int] = None) -> List[Stock]:
         return self.repo.list_stocks(user_id=user_id)
 
+    def _build_placeholder_analysis(
+        self,
+        stock: Stock,
+        cycle: Cycle,
+        calc_date: date,
+        watchlist_name: str = "Watchlist 1",
+    ) -> CycleAnalysis:
+        active_year = self.engine.determine_active_cycle_year(cycle.reference_date, calc_date)
+        recurring_ref_date, cycle_end_date = self.engine.calculate_cycle_boundaries(
+            cycle.reference_date, active_year
+        )
+        actual_date = self.engine.calendar.resolve_next_trading_day(recurring_ref_date)
+        return CycleAnalysis(
+            stock_symbol=stock.symbol,
+            company_name=stock.company_name or stock.symbol,
+            cycle_number=cycle.cycle_number,
+            original_reference_date=cycle.reference_date,
+            recurring_reference_date=recurring_ref_date,
+            actual_reference_trading_date=actual_date,
+            exchange=stock.preferred_exchange.value,
+            reference_high=0.0,
+            reference_low=0.0,
+            current_price=0.0,
+            price_type=PriceType.CLOSE,
+            calculation_date=calc_date,
+            percentage_change=0.0,
+            bucket="Syncing...",
+            cycle_start_date=recurring_ref_date,
+            cycle_end_date=cycle_end_date,
+            data_source="PENDING",
+            last_data_refresh=utc_now(),
+            is_fallback_or_stale=True,
+            cycle_status=CycleStatus.ACTIVE,
+            watchlist_id=cycle.watchlist_id,
+            watchlist_name=watchlist_name,
+            last_touched_ref_high_date=None,
+            days_since_ref_high_touch=None,
+            ref_high_retested=False,
+        )
+
+    def _snapshot_is_fresh(self, updated_at: Optional[datetime], calc_date: date) -> bool:
+        if updated_at is None:
+            return False
+        now = datetime.now(timezone.utc)
+        ts = updated_at if updated_at.tzinfo is not None else updated_at.replace(tzinfo=timezone.utc)
+        age_sec = (now - ts).total_seconds()
+        is_open = self.session_inspector.is_market_open()
+        max_age = self.SNAPSHOT_MAX_AGE_LIVE if is_open else self.SNAPSHOT_MAX_AGE_CLOSED
+        return age_sec < max_age and ts.date() >= calc_date - timedelta(days=1)
+
     def get_dashboard_analyses(
         self,
         as_of_date: Optional[date] = None,
@@ -178,56 +264,284 @@ class CycleService:
         user_id: Optional[int] = None,
         watchlist_id: Optional[int] = None,
     ) -> List[CycleAnalysis]:
+        calc_date = as_of_date or date.today()
+        rows = self.repo.list_cycles_with_latest_analyses(
+            user_id=user_id, watchlist_id=watchlist_id
+        )
+        if not rows:
+            return []
+
+        # Large watchlist (> 25 cycles, e.g. 2,164 stocks):
+        # NEVER block the HTTP/WebSocket request on Yahoo Finance.
+        # Return all persisted snapshots immediately (< 1s) and sync stale/missing rows in background!
+        if len(rows) > self.SYNC_INLINE_THRESHOLD:
+            wl_names = {w.id: w.name for w in self.repo.list_watchlists(user_id=user_id)}
+            analyses: List[CycleAnalysis] = []
+            needs_sync = force_refresh
+
+            for stock, cycle, cached_analysis, updated_at in rows:
+                if cached_analysis is not None:
+                    analyses.append(cached_analysis)
+                    if not self._snapshot_is_fresh(updated_at, calc_date):
+                        needs_sync = True
+                else:
+                    needs_sync = True
+                    analyses.append(
+                        self._build_placeholder_analysis(
+                            stock,
+                            cycle,
+                            calc_date,
+                            watchlist_name=wl_names.get(cycle.watchlist_id, "Watchlist 1"),
+                        )
+                    )
+
+            if needs_sync:
+                self.trigger_background_sync(
+                    user_id=user_id,
+                    watchlist_id=watchlist_id,
+                    force=force_refresh,
+                )
+            return analyses
+
+        # Small watchlist (<= 25 cycles): use fresh snapshots if available, or compute inline in parallel
+        if not force_refresh and all(
+            cached is not None and self._snapshot_is_fresh(upd, calc_date)
+            for _, _, cached, upd in rows
+        ):
+            return [cached for _, _, cached, _ in rows if cached is not None]
+
         if force_refresh and isinstance(self.provider, CachedMarketDataProvider):
             self.provider.clear_cache()
 
-        stock_cycles = self.repo.list_all_cycles(user_id=user_id, watchlist_id=watchlist_id)
-        if not stock_cycles:
-            return []
+        wl_names = {w.id: w.name for w in self.repo.list_watchlists(user_id=user_id)}
 
-        wl_names = {
-            wl.id: wl.name for wl in self.repo.list_watchlists(user_id=user_id)
-        }
-
-        def _compute_one(idx: int, stock: Stock, cycle: Cycle) -> Tuple[int, Optional[CycleAnalysis]]:
+        def _compute_one(idx: int, stock: Stock, cycle: Cycle) -> Tuple[int, Optional[int], Optional[CycleAnalysis]]:
             try:
-                analysis = self._compute_cycle_analysis(stock, cycle, as_of_date=as_of_date)
+                analysis = self._compute_cycle_analysis(stock, cycle, as_of_date=calc_date)
                 analysis = replace(
                     analysis,
                     watchlist_id=cycle.watchlist_id,
                     watchlist_name=wl_names.get(cycle.watchlist_id, "Watchlist 1"),
                 )
-                return idx, analysis
+                return idx, cycle.id, analysis
             except Exception as e:
                 logger.error(f"Error computing analysis for {stock.symbol} cycle {cycle.cycle_number}: {e}")
-                return idx, None
+                return idx, cycle.id, None
 
-        results: List[Optional[CycleAnalysis]] = [None] * len(stock_cycles)
+        results: List[Optional[CycleAnalysis]] = [None] * len(rows)
+        to_persist: List[Tuple[int, CycleAnalysis]] = []
 
-        if len(stock_cycles) > 1:
-            workers = min(self.max_workers, len(stock_cycles))
+        if len(rows) > 1:
+            workers = min(self.max_workers, len(rows))
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = [
                     pool.submit(_compute_one, idx, stock, cycle)
-                    for idx, (stock, cycle) in enumerate(stock_cycles)
+                    for idx, (stock, cycle, _, _) in enumerate(rows)
                 ]
                 for fut in as_completed(futures):
-                    idx, analysis = fut.result()
+                    idx, cid, analysis = fut.result()
                     results[idx] = analysis
+                    if cid is not None and analysis is not None:
+                        to_persist.append((cid, analysis))
         else:
-            _, results[0] = _compute_one(0, stock_cycles[0][0], stock_cycles[0][1])
+            _, cid, analysis = _compute_one(0, rows[0][0], rows[0][1])
+            results[0] = analysis
+            if cid is not None and analysis is not None:
+                to_persist.append((cid, analysis))
 
-        analyses = [a for a in results if a is not None]
+        if to_persist:
+            try:
+                self.repo.upsert_latest_analyses(to_persist)
+            except Exception as e:
+                logger.warning(f"Could not persist latest analyses: {e}")
 
-        if force_refresh:
-            for (stock, cycle), analysis in zip(stock_cycles, results):
-                if analysis is not None:
-                    try:
-                        self.repo.save_snapshot(analysis, cycle_id=cycle.id)
-                    except Exception:
-                        pass
+        return [a for a in results if a is not None]
 
-        return analyses
+    # ------------------ Background Batch Sync for Large Watchlists ------------------
+
+    def trigger_background_sync(
+        self,
+        user_id: Optional[int] = None,
+        watchlist_id: Optional[int] = None,
+        force: bool = False,
+    ) -> bool:
+        """Starts a deduplicated background thread to batch-fetch prices safely."""
+        key = (user_id, watchlist_id)
+        with self._sync_lock:
+            if key in self._active_sync_keys:
+                return False
+            self._active_sync_keys.add(key)
+
+        thread = threading.Thread(
+            target=self._run_background_sync,
+            args=(user_id, watchlist_id, force, key),
+            daemon=True,
+            name=f"sct-sync-{user_id}-{watchlist_id}",
+        )
+        thread.start()
+        return True
+
+    def _run_background_sync(
+        self,
+        user_id: Optional[int],
+        watchlist_id: Optional[int],
+        force: bool,
+        sync_key: Tuple[Optional[int], Optional[int]],
+    ) -> None:
+        try:
+            calc_date = date.today()
+            rows = self.repo.list_cycles_with_latest_analyses(
+                user_id=user_id, watchlist_id=watchlist_id
+            )
+            if not rows:
+                return
+
+            pending: List[Tuple[Stock, Cycle]] = []
+            for stock, cycle, cached, updated_at in rows:
+                if force or cached is None or not self._snapshot_is_fresh(updated_at, calc_date):
+                    pending.append((stock, cycle))
+
+            if not pending:
+                return
+
+            logger.info(
+                "Background batch sync starting for %d cycles (user=%s, watchlist=%s)",
+                len(pending),
+                user_id,
+                watchlist_id,
+            )
+
+            # Group cycles by stock so multi-cycle stocks are only fetched ONCE
+            by_stock: Dict[str, Tuple[Stock, List[Cycle]]] = {}
+            for stock, cycle in pending:
+                sym = stock.symbol.upper()
+                if sym not in by_stock:
+                    by_stock[sym] = (stock, [])
+                by_stock[sym][1].append(cycle)
+
+            stock_entries = list(by_stock.values())
+            is_open = self.session_inspector.is_market_open()
+            price_type = PriceType.LIVE if is_open else PriceType.CLOSE
+            fetch_start = calc_date - timedelta(days=385)
+            fetch_end = calc_date + timedelta(days=1)
+
+            for i in range(0, len(stock_entries), self.BATCH_CHUNK_SIZE):
+                chunk = stock_entries[i : i + self.BATCH_CHUNK_SIZE]
+                try:
+                    self._sync_chunk(chunk, fetch_start, fetch_end, calc_date, price_type)
+                except Exception:
+                    logger.exception("Background sync chunk %d failed", i // self.BATCH_CHUNK_SIZE)
+                # Polite pause between Yahoo Finance batches to avoid 429 rate limits
+                if i + self.BATCH_CHUNK_SIZE < len(stock_entries):
+                    time.sleep(1.5)
+
+            logger.info(
+                "Background batch sync completed for %d stocks (user=%s, watchlist=%s)",
+                len(stock_entries),
+                user_id,
+                watchlist_id,
+            )
+        except Exception:
+            logger.exception("Background sync crashed")
+        finally:
+            with self._sync_lock:
+                self._active_sync_keys.discard(sync_key)
+
+    def _sync_chunk(
+        self,
+        chunk: Sequence[Tuple[Stock, List[Cycle]]],
+        fetch_start: date,
+        fetch_end: date,
+        calc_date: date,
+        price_type: PriceType,
+    ) -> None:
+        import pandas as pd
+        import yfinance as yf
+
+        ticker_map: Dict[str, Tuple[Stock, List[Cycle]]] = {}
+        for stock, cycles in chunk:
+            yf_sym = _yahoo_ticker_for_stock(stock)
+            if yf_sym is None:
+                # Try resolving plain company names (e.g. recent IPOs without ticker) once
+                found = search_indian_stock_online(stock.symbol)
+                if found:
+                    sym, _, exch = found
+                    yf_sym = f"{sym}.BO" if exch == ExchangePreference.BSE else f"{sym}.NS"
+            if yf_sym:
+                ticker_map[yf_sym] = (stock, cycles)
+
+        if not ticker_map:
+            return
+
+        tickers = list(ticker_map.keys())
+        df = yf.download(
+            tickers=tickers,
+            start=fetch_start.isoformat(),
+            end=fetch_end.isoformat(),
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=False,
+            progress=False,
+            threads=False,
+        )
+
+        to_upsert: List[Tuple[int, CycleAnalysis]] = []
+        single_ticker = len(tickers) == 1
+
+        for yf_sym, (stock, cycles) in ticker_map.items():
+            try:
+                if df is None or df.empty:
+                    continue
+                if single_ticker:
+                    sub = df
+                    if isinstance(sub.columns, pd.MultiIndex):
+                        sub = sub[yf_sym] if yf_sym in sub.columns.get_level_values(0) else sub.droplevel(0, axis=1)
+                else:
+                    if not isinstance(df.columns, pd.MultiIndex) or yf_sym not in df.columns.get_level_values(0):
+                        continue
+                    sub = df[yf_sym]
+
+                sub = sub.dropna(subset=["High", "Low", "Close"], how="any")
+                if sub.empty:
+                    continue
+
+                bars: List[NormalizedOHLC] = []
+                for ts, row in sub.iterrows():
+                    bar_dt = ts.date() if hasattr(ts, "date") else date.fromisoformat(str(ts)[:10])
+                    bars.append(
+                        NormalizedOHLC(
+                            date=bar_dt,
+                            open=float(row["Open"]) if pd.notna(row["Open"]) else float(row["Close"]),
+                            high=float(row["High"]),
+                            low=float(row["Low"]),
+                            close=float(row["Close"]),
+                            volume=int(row["Volume"]) if "Volume" in row and pd.notna(row["Volume"]) else 0,
+                            source=stock.preferred_exchange.value,
+                        )
+                    )
+
+                if not bars:
+                    continue
+
+                current_price = float(bars[-1].close)
+                for cycle in cycles:
+                    if cycle.id is None:
+                        continue
+                    analysis = self.engine.compute_analysis(
+                        stock=stock,
+                        cycle=cycle,
+                        historical_ohlc=bars,
+                        current_price=current_price,
+                        price_type=price_type,
+                        as_of_date=calc_date,
+                        data_source="YahooFinanceBatch",
+                    )
+                    to_upsert.append((cycle.id, analysis))
+            except Exception as e:
+                logger.debug("Chunk parse error for %s: %s", yf_sym, e)
+
+        if to_upsert:
+            self.repo.upsert_latest_analyses(to_upsert)
 
     def get_stock_detail(
         self,

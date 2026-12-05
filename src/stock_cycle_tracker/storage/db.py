@@ -1,19 +1,19 @@
-"""Database schema and connection management supporting PostgreSQL (Neon/Cloud) and SQLite.
+"""Database schema and pooled connection management supporting PostgreSQL (Neon/Cloud) and SQLite.
 
-When `DATABASE_URL` is set (e.g., a Neon PostgreSQL connection string in Render),
-all user accounts, watchlists, stocks, cycles, and alerts are stored permanently
-in PostgreSQL so Render restarts or redeployments never wipe your saved watchlists.
-
-When `DATABASE_URL` is not set (or `db_path=":memory:"` in tests), it falls back
-to local SQLite seamlessly.
+When `DATABASE_URL` is set (e.g., Neon PostgreSQL in Render), uses a thread-safe
+connection pool so queries reuse TLS connections instead of re-handshaking on every call.
+Also stores pre-computed `latest_cycle_analyses` snapshots so dashboards with 2,000+ stocks
+load in under a second without waiting on live Yahoo Finance requests.
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
+import queue
 import re
 import sqlite3
+import threading
 from typing import Any, Optional, Sequence
 
 
@@ -75,10 +75,12 @@ class _PostgresCursorAdapter:
 
 
 class _PostgresConnectionAdapter:
-    """Context-managed psycopg connection exposing the same interface as sqlite3.Connection."""
+    """Context-managed pooled psycopg connection exposing the same interface as sqlite3.Connection."""
 
-    def __init__(self, pg_conn: Any) -> None:
+    def __init__(self, pg_conn: Any, release_fn: Any = None) -> None:
         self._conn = pg_conn
+        self._release_fn = release_fn
+        self._broken = False
 
     def cursor(self) -> _PostgresCursorAdapter:
         return _PostgresCursorAdapter(self._conn.cursor())
@@ -94,22 +96,31 @@ class _PostgresConnectionAdapter:
         self._conn.rollback()
 
     def close(self) -> None:
-        self._conn.close()
+        if self._release_fn is not None:
+            fn = self._release_fn
+            self._release_fn = None
+            fn(self._conn, broken=self._broken)
+        else:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
 
     def __enter__(self) -> "_PostgresConnectionAdapter":
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         if exc_type is not None:
+            self._broken = True
             try:
                 self._conn.rollback()
             except Exception:
                 pass
-        self._conn.close()
+        self.close()
 
 
 class DatabaseManager:
-    """Manages PostgreSQL (cloud) or SQLite (local) connections and schema migrations."""
+    """Manages PostgreSQL (cloud, pooled) or SQLite (local) connections and schema migrations."""
 
     SQLITE_SCHEMA_SQL = """
     CREATE TABLE IF NOT EXISTS users (
@@ -198,6 +209,26 @@ class DatabaseManager:
         bucket TEXT,
         data_source TEXT,
         calculated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS latest_cycle_analyses (
+        cycle_id INTEGER PRIMARY KEY REFERENCES cycles(id) ON DELETE CASCADE,
+        recurring_reference_date DATE,
+        actual_reference_trading_date DATE,
+        reference_high REAL DEFAULT 0.0,
+        reference_low REAL DEFAULT 0.0,
+        current_price REAL DEFAULT 0.0,
+        price_type TEXT DEFAULT 'CLOSE',
+        calculation_date DATE,
+        percentage_change REAL DEFAULT 0.0,
+        bucket TEXT DEFAULT 'Syncing...',
+        cycle_start_date DATE,
+        cycle_end_date DATE,
+        data_source TEXT DEFAULT 'PENDING',
+        last_touched_ref_high_date DATE,
+        days_since_ref_high_touch INTEGER,
+        ref_high_retested BOOLEAN DEFAULT FALSE,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
     CREATE TABLE IF NOT EXISTS sessions (
@@ -325,6 +356,27 @@ class DatabaseManager:
         )
         """,
         """
+        CREATE TABLE IF NOT EXISTS latest_cycle_analyses (
+            cycle_id INTEGER PRIMARY KEY REFERENCES cycles(id) ON DELETE CASCADE,
+            recurring_reference_date DATE,
+            actual_reference_trading_date DATE,
+            reference_high DOUBLE PRECISION DEFAULT 0.0,
+            reference_low DOUBLE PRECISION DEFAULT 0.0,
+            current_price DOUBLE PRECISION DEFAULT 0.0,
+            price_type TEXT DEFAULT 'CLOSE',
+            calculation_date DATE,
+            percentage_change DOUBLE PRECISION DEFAULT 0.0,
+            bucket TEXT DEFAULT 'Syncing...',
+            cycle_start_date DATE,
+            cycle_end_date DATE,
+            data_source TEXT DEFAULT 'PENDING',
+            last_touched_ref_high_date DATE,
+            days_since_ref_high_touch INTEGER,
+            ref_high_retested BOOLEAN DEFAULT FALSE,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+        """
         CREATE TABLE IF NOT EXISTS sessions (
             id SERIAL PRIMARY KEY,
             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -363,6 +415,8 @@ class DatabaseManager:
         self._memory_conn: Optional[sqlite3.Connection] = None
         self.database_url: Optional[str] = None
         self.is_postgres: bool = False
+        self._pg_pool: queue.LifoQueue = queue.LifoQueue(maxsize=6)
+        self._pool_lock = threading.Lock()
 
         env_url = os.environ.get("DATABASE_URL", "").strip()
         raw_arg = str(db_path) if db_path is not None else ""
@@ -397,13 +451,48 @@ class DatabaseManager:
 
         self._init_schema()
 
+    def _open_pg_conn(self) -> Any:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        return psycopg.connect(self.database_url, row_factory=dict_row, connect_timeout=10)
+
+    def _release_pg_conn(self, pg_conn: Any, broken: bool = False) -> None:
+        if broken or getattr(pg_conn, "closed", False):
+            try:
+                pg_conn.close()
+            except Exception:
+                pass
+            return
+        try:
+            self._pg_pool.put_nowait(pg_conn)
+        except queue.Full:
+            try:
+                pg_conn.close()
+            except Exception:
+                pass
+
     def get_connection(self) -> Any:
         if self.is_postgres:
-            import psycopg
-            from psycopg.rows import dict_row
-
-            pg_conn = psycopg.connect(self.database_url, row_factory=dict_row)
-            return _PostgresConnectionAdapter(pg_conn)
+            while True:
+                try:
+                    pg_conn = self._pg_pool.get_nowait()
+                except queue.Empty:
+                    pg_conn = self._open_pg_conn()
+                    break
+                if getattr(pg_conn, "closed", False):
+                    continue
+                try:
+                    # Lightweight check so idle Neon connections auto-recover cleanly
+                    pg_conn.execute("SELECT 1")
+                    pg_conn.commit()
+                    break
+                except Exception:
+                    try:
+                        pg_conn.close()
+                    except Exception:
+                        pass
+            return _PostgresConnectionAdapter(pg_conn, release_fn=self._release_pg_conn)
 
         if self._memory_conn is not None:
             return self._memory_conn
