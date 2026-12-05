@@ -612,12 +612,13 @@ Error generating stack: `+a.message+`
   }
 
   /* ── Dashboard Screen ────────────────────────────────────────────────── */
-  const DASH_COLS = "1.55fr 0.45fr 0.9fr 0.9fr 0.85fr 0.85fr 1.05fr 0.82fr 1.05fr 0.65fr 0.62fr";
+  const DASH_COLS = "36px 1.5fr 0.44fr 0.88fr 0.88fr 0.82fr 0.82fr 1.02fr 0.8fr 1.02fr 0.62fr 0.6fr";
 
   function Dashboard({ watchlists, activeWatchlistId, onSelectWatchlist, onWatchlistsChange, onOpenChart, onGo }) {
     const [analyses, setAnalyses] = useState(null);
     const [error, setError] = useState(null);
     const [refreshing, setRefreshing] = useState(false);
+    const [deleting, setDeleting] = useState(false);
     const [query, setQuery] = useState("");
     const [bucket, setBucket] = useState("ALL");
     const [exchange, setExchange] = useState("ALL");
@@ -625,7 +626,9 @@ Error generating stack: `+a.message+`
     const [sortDir, setSortDir] = useState("asc");
     const [visibleLimit, setVisibleLimit] = useState(250);
     const [editingRow, setEditingRow] = useState(null);
+    const [selectedIds, setSelectedIds] = useState(() => new Set());
     const [toast, setToast] = useState(null);
+    const selectAllRef = useRef(null);
 
     const load = async (refresh = false, wlId = activeWatchlistId) => {
       setRefreshing(refresh);
@@ -643,6 +646,7 @@ Error generating stack: `+a.message+`
 
     useEffect(() => {
       setVisibleLimit(250);
+      setSelectedIds(new Set());
       void load(false, activeWatchlistId);
     }, [activeWatchlistId]);
 
@@ -711,9 +715,100 @@ Error generating stack: `+a.message+`
       });
     }, [analyses, query, bucket, exchange, sortKey, sortDir]);
 
+    const selectableFilteredIds = useMemo(
+      () => filteredAndSorted.map((r) => r.cycleId).filter((id) => id !== null && id !== undefined),
+      [filteredAndSorted]
+    );
+
+    const allFilteredSelected =
+      selectableFilteredIds.length > 0 &&
+      selectableFilteredIds.every((id) => selectedIds.has(id));
+    const someFilteredSelected =
+      !allFilteredSelected && selectableFilteredIds.some((id) => selectedIds.has(id));
+
+    useEffect(() => {
+      if (selectAllRef.current) {
+        selectAllRef.current.indeterminate = someFilteredSelected;
+      }
+    }, [someFilteredSelected, allFilteredSelected]);
+
+    const toggleSelectAll = () => {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (allFilteredSelected) {
+          for (const id of selectableFilteredIds) next.delete(id);
+        } else {
+          for (const id of selectableFilteredIds) next.add(id);
+        }
+        return next;
+      });
+    };
+
+    const toggleSelectOne = (cycleId) => {
+      if (cycleId === null || cycleId === undefined) return;
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(cycleId)) next.delete(cycleId);
+        else next.add(cycleId);
+        return next;
+      });
+    };
+
+    const handleBulkDelete = async () => {
+      const count = selectedIds.size;
+      if (!count || deleting) return;
+      const isClearingAll = analyses && count >= analyses.length && !query.trim() && bucket === "ALL" && exchange === "ALL";
+      const confirmMsg = isClearingAll
+        ? `Delete ALL ${count.toLocaleString("en-IN")} cycles in this watchlist? Your other watchlists will not be affected.`
+        : `Delete ${count.toLocaleString("en-IN")} selected cycle${count > 1 ? "s" : ""}? This cannot be undone.`;
+      if (!window.confirm(confirmMsg)) return;
+
+      setDeleting(true);
+      try {
+        if (isClearingAll) {
+          const res = await call("clearWatchlist", { watchlistId: activeWatchlistId });
+          setAnalyses([]);
+          setSelectedIds(new Set());
+          setToast(`Cleared ${Number(res.deleted || count).toLocaleString("en-IN")} cycles from this watchlist. Ready for your new Excel upload.`);
+        } else {
+          const idsArr = Array.from(selectedIds);
+          const res = await call("bulkDeleteCycles", { ids: idsArr });
+          const removedSet = new Set(idsArr);
+          setAnalyses((prev) => (prev || []).filter((r) => !removedSet.has(r.cycleId)));
+          setSelectedIds(new Set());
+          setToast(`Deleted ${Number(res.deleted || count).toLocaleString("en-IN")} selected cycles.`);
+        }
+        window.setTimeout(() => setToast(null), 6000);
+      } catch (c) {
+        setError(c.message || "Could not delete selected cycles.");
+      } finally {
+        setDeleting(false);
+      }
+    };
+
+    const handleClearWatchlist = async () => {
+      if (!analyses || !analyses.length || deleting) return;
+      const activeWl = (watchlists || []).find((w) => w.id === activeWatchlistId);
+      const wlLabel = (activeWl && activeWl.name) || "this watchlist";
+      if (!window.confirm(`Delete ALL ${analyses.length.toLocaleString("en-IN")} cycles in "${wlLabel}"? You can then upload a fresh Excel file cleanly.`)) return;
+
+      setDeleting(true);
+      try {
+        const res = await call("clearWatchlist", { watchlistId: activeWatchlistId });
+        setAnalyses([]);
+        setSelectedIds(new Set());
+        setToast(`Cleared ${Number(res.deleted || analyses.length).toLocaleString("en-IN")} cycles from ${wlLabel}. Go to Excel to upload your revised file.`);
+        window.setTimeout(() => setToast(null), 7000);
+      } catch (c) {
+        setError(c.message || "Could not clear watchlist.");
+      } finally {
+        setDeleting(false);
+      }
+    };
+
     const onScrollList = (e) => {
       const el = e.currentTarget;
-      if (el.scrollHeight - el.scrollTop - el.clientHeight < 360) {
+      if (el.scrollHeight - el.scrollTop - el.clientHeight < 420) {
         setVisibleLimit((prev) => (prev < filteredAndSorted.length ? prev + 250 : prev));
       }
     };
@@ -739,149 +834,208 @@ Error generating stack: `+a.message+`
     const visibleRows = filteredAndSorted.slice(0, visibleLimit);
 
     return h("div", { className: "page" },
-      h("div", { className: "page-head" },
-        h("div", null,
-          h("h1", null, "Cycle overview"),
-          h("p", null,
-            lastTradingDate
-              ? `Annual research-date cycles benchmarked against reference high & low · Last trading date: ${lastTradingDate}`
-              : "Annual research-date cycles benchmarked against the historical reference high and low."
-          )
-        ),
-        h("button", { className: "btn btn-ghost", onClick: () => void load(true), disabled: refreshing },
-          h(IconRefresh, { size: 16 }),
-          refreshing ? "Refreshing…" : "Refresh"
-        )
-      ),
-
-      h(WatchlistBar, {
-        watchlists,
-        activeId: activeWatchlistId,
-        onSelect: onSelectWatchlist,
-        onWatchlistsChange,
-      }),
-
-      h("div", { className: "tally" },
-        h("div", { className: "tally-item" },
-          h("span", { className: "tally-label" }, "Tracked stocks"),
-          h("span", { className: "tally-value num" }, stocks.toLocaleString("en-IN"))
-        ),
-        h("div", { className: "tally-item" },
-          h("span", { className: "tally-label" }, "Active cycles"),
-          h("span", { className: "tally-value num" }, analyses.length.toLocaleString("en-IN"))
-        ),
-        h("div", { className: "tally-item" },
-          h("span", { className: "tally-label" }, "At or above ref high"),
-          h("span", { className: "tally-value num", style: { color: "var(--accent)" } }, upside.toLocaleString("en-IN"))
-        ),
-        h("div", { className: "tally-item" },
-          h("span", { className: "tally-label" }, "Below ref high"),
-          h("span", { className: "tally-value num", style: { color: "var(--apricot)" } }, downside.toLocaleString("en-IN"))
-        ),
-        h("div", { className: "tally-item", style: { flex: 1, minWidth: 220 } },
-          h("span", { className: "tally-label" }, "Performance split (synced)"),
-          h("div", {
-            style: {
-              display: "flex",
-              height: 6,
-              borderRadius: 999,
-              overflow: "hidden",
-              marginTop: 10,
-              background: "var(--rule)",
-            },
-          },
-            h("span", { style: { width: `${share}%`, background: "var(--apricot)" } }),
-            h("span", { style: { width: `${100 - share}%`, background: "var(--accent)" } })
+      h("div", { className: "dash-scroll", onScroll: onScrollList },
+        h("div", { className: "page-head" },
+          h("div", null,
+            h("h1", null, "Cycle overview"),
+            h("p", null,
+              lastTradingDate
+                ? `Annual research-date cycles benchmarked against reference high & low · Last trading date: ${lastTradingDate}`
+                : "Annual research-date cycles benchmarked against the historical reference high and low."
+            )
           ),
-          h("span", { className: "tally-label", style: { marginTop: 6 } },
-            `${share}% below reference high · ${syncedRows.length.toLocaleString("en-IN")} of ${analyses.length.toLocaleString("en-IN")} priced`
+          h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" } },
+            analyses.length > 0 && h("button", {
+              className: "btn btn-danger-ghost",
+              onClick: () => void handleClearWatchlist(),
+              disabled: deleting || refreshing,
+              title: "Remove all cycles from this watchlist so you can upload a fresh Excel file",
+            }, h(IconTrash, { size: 15 }), deleting ? "Clearing…" : "Clear watchlist"),
+            h("button", { className: "btn btn-ghost", onClick: () => void load(true), disabled: refreshing || deleting },
+              h(IconRefresh, { size: 16 }),
+              refreshing ? "Refreshing…" : "Refresh"
+            )
           )
-        )
-      ),
+        ),
 
-      syncingCount > 0 && h("div", { className: "sync-banner" },
-        h("span", null, `Syncing prices in background: ${syncingCount.toLocaleString("en-IN")} cycles pending. Click Refresh every 1–2 minutes to load newly synced batches.`),
-        h("button", { className: "btn btn-ghost", onClick: () => void load(true), disabled: refreshing, style: { minHeight: 32, padding: "0 12px" } }, "Check progress")
-      ),
+        h(WatchlistBar, {
+          watchlists,
+          activeId: activeWatchlistId,
+          onSelect: onSelectWatchlist,
+          onWatchlistsChange,
+        }),
 
-      toast && h("div", { className: "notice", "data-tone": "success", style: { marginTop: 10 } },
-        h("span", null, toast)
-      ),
+        h("div", { className: "tally" },
+          h("div", { className: "tally-item" },
+            h("span", { className: "tally-label" }, "Tracked stocks"),
+            h("span", { className: "tally-value num" }, stocks.toLocaleString("en-IN"))
+          ),
+          h("div", { className: "tally-item" },
+            h("span", { className: "tally-label" }, "Active cycles"),
+            h("span", { className: "tally-value num" }, analyses.length.toLocaleString("en-IN"))
+          ),
+          h("div", { className: "tally-item" },
+            h("span", { className: "tally-label" }, "At or above ref high"),
+            h("span", { className: "tally-value num", style: { color: "var(--accent)" } }, upside.toLocaleString("en-IN"))
+          ),
+          h("div", { className: "tally-item" },
+            h("span", { className: "tally-label" }, "Below ref high"),
+            h("span", { className: "tally-value num", style: { color: "var(--apricot)" } }, downside.toLocaleString("en-IN"))
+          ),
+          h("div", { className: "tally-item", style: { flex: 1, minWidth: 220 } },
+            h("span", { className: "tally-label" }, "Performance split (synced)"),
+            h("div", {
+              style: {
+                display: "flex",
+                height: 6,
+                borderRadius: 999,
+                overflow: "hidden",
+                marginTop: 10,
+                background: "var(--rule)",
+              },
+            },
+              h("span", { style: { width: `${share}%`, background: "var(--apricot)" } }),
+              h("span", { style: { width: `${100 - share}%`, background: "var(--accent)" } })
+            ),
+            h("span", { className: "tally-label", style: { marginTop: 6 } },
+              `${share}% below reference high · ${syncedRows.length.toLocaleString("en-IN")} of ${analyses.length.toLocaleString("en-IN")} priced`
+            )
+          )
+        ),
 
-      h("div", {
-        style: {
-          display: "flex",
-          gap: 12,
-          flexWrap: "wrap",
-          alignItems: "flex-end",
-          margin: "14px 0 8px",
+        syncingCount > 0 && h("div", { className: "sync-banner" },
+          h("span", null, `Syncing prices in background: ${syncingCount.toLocaleString("en-IN")} cycles pending. Click Refresh every 1–2 minutes to load newly synced batches.`),
+          h("button", { className: "btn btn-ghost", onClick: () => void load(true), disabled: refreshing, style: { minHeight: 32, padding: "0 12px" } }, "Check progress")
+        ),
+
+        toast && h("div", { className: "notice", "data-tone": "success", style: { marginTop: 10 } },
+          h("span", null, toast)
+        ),
+
+        h("div", {
+          style: {
+            display: "flex",
+            gap: 12,
+            flexWrap: "wrap",
+            alignItems: "flex-end",
+            margin: "14px 0 10px",
+          },
         },
-      },
-        h("div", { className: "field", style: { flex: "1 1 220px" } },
-          h("label", { htmlFor: "search" }, "Search"),
-          h("input", {
-            id: "search",
-            value: query,
-            onChange: (e) => { setQuery(e.target.value); setVisibleLimit(250); },
-            placeholder: "Symbol or company",
-          })
-        ),
-        h("div", { className: "field", style: { flex: "0 1 200px" } },
-          h("label", { htmlFor: "bucket" }, "Bucket"),
-          h("select", { id: "bucket", value: bucket, onChange: (e) => { setBucket(e.target.value); setVisibleLimit(250); } },
-            h("option", { value: "ALL" }, "All buckets"),
-            h("option", { value: "UPSIDE" }, "All upside"),
-            h("option", { value: "DOWNSIDE" }, "All downside"),
-            buckets.map((name) => h("option", { key: name, value: name }, name))
+          h("div", { className: "field", style: { flex: "1 1 220px" } },
+            h("label", { htmlFor: "search" }, "Search"),
+            h("input", {
+              id: "search",
+              value: query,
+              onChange: (e) => { setQuery(e.target.value); setVisibleLimit(250); },
+              placeholder: "Symbol or company",
+            })
+          ),
+          h("div", { className: "field", style: { flex: "0 1 200px" } },
+            h("label", { htmlFor: "bucket" }, "Bucket"),
+            h("select", { id: "bucket", value: bucket, onChange: (e) => { setBucket(e.target.value); setVisibleLimit(250); } },
+              h("option", { value: "ALL" }, "All buckets"),
+              h("option", { value: "UPSIDE" }, "All upside"),
+              h("option", { value: "DOWNSIDE" }, "All downside"),
+              buckets.map((name) => h("option", { key: name, value: name }, name))
+            )
+          ),
+          h("div", { className: "field", style: { flex: "0 1 130px" } },
+            h("label", { htmlFor: "exchange" }, "Exchange"),
+            h("select", { id: "exchange", value: exchange, onChange: (e) => { setExchange(e.target.value); setVisibleLimit(250); } },
+              h("option", { value: "ALL" }, "All"),
+              h("option", { value: "NSE" }, "NSE"),
+              h("option", { value: "BSE" }, "BSE")
+            )
+          ),
+          h("button", { className: "btn", onClick: () => onGo("cycles") },
+            h(IconPlus, { size: 16 }),
+            "Add cycle"
           )
         ),
-        h("div", { className: "field", style: { flex: "0 1 130px" } },
-          h("label", { htmlFor: "exchange" }, "Exchange"),
-          h("select", { id: "exchange", value: exchange, onChange: (e) => { setExchange(e.target.value); setVisibleLimit(250); } },
-            h("option", { value: "ALL" }, "All"),
-            h("option", { value: "NSE" }, "NSE"),
-            h("option", { value: "BSE" }, "BSE")
-          )
-        ),
-        h("button", { className: "btn", onClick: () => onGo("cycles") },
-          h(IconPlus, { size: 16 }),
-          "Add cycle"
-        )
-      ),
 
-      filteredAndSorted.length === 0
-        ? h("div", { className: "empty" },
-            h(IconInbox, null),
-            h("h3", null, analyses.length ? "No cycles match these filters" : "No cycles tracked in this watchlist"),
-            h("p", null, analyses.length ? "Clear the search or pick a different bucket." : "Add a stock cycle or upload an Excel sheet to start tracking."),
-            analyses.length
-              ? h("button", { className: "btn btn-ghost", onClick: () => { setQuery(""); setBucket("ALL"); setExchange("ALL"); } }, "Clear filters")
-              : h("button", { className: "btn", onClick: () => onGo("cycles") }, "Add your first cycle")
-          )
-        : h("div", { className: "scroll-area", onScroll: onScrollList },
-            h("div", { className: "list dash-table" },
-              h("div", { className: "row row-head row-sticky", style: { gridTemplateColumns: DASH_COLS } },
-                h(SortHeader, { label: "Stock", sortKey: "symbol", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
-                h(SortHeader, { label: "Cycle", sortKey: "cycleNumber", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
-                h(SortHeader, { label: "Research date", sortKey: "researchDate", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
-                h(SortHeader, { label: "Resolved", sortKey: "resolvedDate", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
-                h(SortHeader, { label: "Ref high", sortKey: "referenceHigh", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
-                h(SortHeader, { label: "Ref low", sortKey: "referenceLow", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
-                h(SortHeader, { label: "Price", sortKey: "currentPrice", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
-                h(SortHeader, { label: "Change", sortKey: "change", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
-                h(SortHeader, { label: "Last touched LD high", sortKey: "lastTouchedDate", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
-                h(SortHeader, { label: "Days diff", sortKey: "daysSinceTouch", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
-                h("span", { style: { textAlign: "right" } }, "Actions")
+        filteredAndSorted.length === 0
+          ? h("div", { className: "empty" },
+              h(IconInbox, null),
+              h("h3", null, analyses.length ? "No cycles match these filters" : "No cycles tracked in this watchlist"),
+              h("p", null, analyses.length ? "Clear the search or pick a different bucket." : "Go to Excel to upload your audited stock list, or add a cycle manually."),
+              analyses.length
+                ? h("button", { className: "btn btn-ghost", onClick: () => { setQuery(""); setBucket("ALL"); setExchange("ALL"); } }, "Clear filters")
+                : h("div", { style: { display: "flex", gap: 10, flexWrap: "wrap", justifyContent: "center" } },
+                    h("button", { className: "btn", onClick: () => onGo("excel") }, h(IconUpload, { size: 16 }), "Upload Excel"),
+                    h("button", { className: "btn btn-ghost", onClick: () => onGo("cycles") }, h(IconPlus, { size: 16 }), "Add cycle")
+                  )
+            )
+          : h("div", { className: "list dash-table" },
+              /* Single sticky top block: Bulk Selection Bar + Column Headings pin to top: 0 on scroll */
+              h("div", { className: "sticky-head-group" },
+                selectedIds.size > 0 && h("div", { className: "bulk-bar" },
+                  h("span", { style: { fontWeight: 600, color: "var(--ink)" } },
+                    `${selectedIds.size.toLocaleString("en-IN")} cycle${selectedIds.size > 1 ? "s" : ""} selected`
+                  ),
+                  h("div", { style: { display: "flex", gap: 8, alignItems: "center" } },
+                    h("button", {
+                      type: "button",
+                      className: "btn btn-quiet",
+                      onClick: () => setSelectedIds(new Set()),
+                      disabled: deleting,
+                      style: { minHeight: 32, padding: "0 12px" },
+                    }, "Clear selection"),
+                    h("button", {
+                      type: "button",
+                      className: "btn btn-danger-ghost",
+                      onClick: () => void handleBulkDelete(),
+                      disabled: deleting,
+                      style: { minHeight: 34, padding: "0 14px" },
+                    }, h(IconTrash, { size: 15 }), deleting ? "Deleting…" : `Delete selected (${selectedIds.size.toLocaleString("en-IN")})`)
+                  )
+                ),
+
+                h("div", { className: "row row-head row-sticky", style: { gridTemplateColumns: DASH_COLS } },
+                  h("div", { className: "row-check-wrap" },
+                    h("input", {
+                      ref: selectAllRef,
+                      type: "checkbox",
+                      className: "row-check",
+                      checked: allFilteredSelected,
+                      onChange: toggleSelectAll,
+                      title: allFilteredSelected ? "Deselect all" : `Select all ${selectableFilteredIds.length.toLocaleString("en-IN")} matching cycles`,
+                      "aria-label": "Select all matching cycles",
+                    })
+                  ),
+                  h(SortHeader, { label: "Stock", sortKey: "symbol", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
+                  h(SortHeader, { label: "Cycle", sortKey: "cycleNumber", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
+                  h(SortHeader, { label: "Research date", sortKey: "researchDate", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
+                  h(SortHeader, { label: "Resolved", sortKey: "resolvedDate", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
+                  h(SortHeader, { label: "Ref high", sortKey: "referenceHigh", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
+                  h(SortHeader, { label: "Ref low", sortKey: "referenceLow", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
+                  h(SortHeader, { label: "Price", sortKey: "currentPrice", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
+                  h(SortHeader, { label: "Change", sortKey: "change", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
+                  h(SortHeader, { label: "Last touched LD high", sortKey: "lastTouchedDate", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
+                  h(SortHeader, { label: "Days diff", sortKey: "daysSinceTouch", currentKey: sortKey, currentDir: sortDir, onSort: handleSort }),
+                  h("span", { style: { textAlign: "right" } }, "Actions")
+                )
               ),
 
               visibleRows.map((row) => {
                 const priced = (row.currentPriceNum ?? parseMoney(row.currentPrice)) > 0;
                 const days = row.daysSinceTouch;
+                const isSelected = row.cycleId !== null && row.cycleId !== undefined && selectedIds.has(row.cycleId);
                 return h("div", {
                   key: `${row.cycleId || row.symbol}-${row.cycleNumber}`,
                   className: "row",
+                  "data-selected": isSelected,
                   style: { gridTemplateColumns: DASH_COLS },
                 },
+                  h("div", { className: "row-check-wrap" },
+                    h("input", {
+                      type: "checkbox",
+                      className: "row-check",
+                      checked: isSelected,
+                      disabled: row.cycleId === null || row.cycleId === undefined,
+                      onChange: () => toggleSelectOne(row.cycleId),
+                      "aria-label": `Select ${row.symbol} cycle ${row.cycleNumber}`,
+                    })
+                  ),
                   h("button", {
                     type: "button",
                     className: "row-stock-btn",
@@ -930,19 +1084,19 @@ Error generating stack: `+a.message+`
                   )
                 );
               })
-            )
-          ),
+            ),
 
-      h("div", { className: "list-foot", style: { justifyContent: "space-between", flexWrap: "wrap" } },
-        h("span", { style: { display: "inline-flex", alignItems: "center", gap: 6 } },
-          h(IconSearch, { size: 13 }),
-          `Showing ${visibleRows.length.toLocaleString("en-IN")} of ${filteredAndSorted.length.toLocaleString("en-IN")} matching cycles (${analyses.length.toLocaleString("en-IN")} total)`
-        ),
-        visibleRows.length < filteredAndSorted.length && h("button", {
-          className: "btn btn-quiet",
-          onClick: () => setVisibleLimit(filteredAndSorted.length),
-          style: { minHeight: 28, fontSize: 12 },
-        }, `Show all ${filteredAndSorted.length.toLocaleString("en-IN")} rows`)
+        h("div", { className: "list-foot", style: { justifyContent: "space-between", flexWrap: "wrap" } },
+          h("span", { style: { display: "inline-flex", alignItems: "center", gap: 6 } },
+            h(IconSearch, { size: 13 }),
+            `Showing ${visibleRows.length.toLocaleString("en-IN")} of ${filteredAndSorted.length.toLocaleString("en-IN")} matching cycles (${analyses.length.toLocaleString("en-IN")} total)`
+          ),
+          visibleRows.length < filteredAndSorted.length && h("button", {
+            className: "btn btn-quiet",
+            onClick: () => setVisibleLimit(filteredAndSorted.length),
+            style: { minHeight: 28, fontSize: 12 },
+          }, `Show all ${filteredAndSorted.length.toLocaleString("en-IN")} rows`)
+        )
       ),
 
       editingRow && h(EditCycleModal, {
@@ -963,6 +1117,11 @@ Error generating stack: `+a.message+`
         onDeleted: (deletedId) => {
           setEditingRow(null);
           setAnalyses((prev) => (prev || []).filter((r) => r.cycleId !== deletedId));
+          setSelectedIds((prev) => {
+            const next = new Set(prev);
+            next.delete(deletedId);
+            return next;
+          });
           setToast(`Deleted ${editingRow.symbol} Cycle #${editingRow.cycleNumber}.`);
           window.setTimeout(() => setToast(null), 5000);
         },
@@ -3695,6 +3854,91 @@ html[data-theme="light"] .hover-readout {
 html[data-theme="light"] .days-pill[data-fresh="true"] {
   background: rgba(16, 185, 129, 0.14);
   color: #047857;
+}
+
+
+/* ── v3 Upgrades: Full-Page Scroll Sticky Top Header & Bulk Select/Delete ── */
+
+.main {
+  padding: 0 28px;
+}
+
+.dash-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: auto;
+  overscroll-behavior: contain;
+  padding-top: 20px;
+  padding-bottom: 24px;
+  padding-right: 4px;
+}
+
+.page > .scroll-area {
+  padding-top: 20px;
+  padding-bottom: 24px;
+}
+
+.dash-table {
+  min-width: 1220px;
+}
+
+.sticky-head-group {
+  position: sticky;
+  top: 0;
+  z-index: 15;
+  background: var(--paper);
+}
+
+.row-sticky {
+  position: static;
+  background: var(--paper);
+  border-top: 1px solid var(--rule);
+  border-bottom: 1px solid var(--rule);
+}
+
+.bulk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  background: var(--paper-2);
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+
+.row-check-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.row-check {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.row[data-selected="true"] {
+  background: rgba(160, 176, 244, 0.09);
+}
+html[data-theme="light"] .row[data-selected="true"] {
+  background: rgba(62, 73, 153, 0.08);
+}
+
+.btn-danger-ghost {
+  background: rgba(244, 186, 135, 0.12);
+  color: var(--apricot);
+  box-shadow: inset 0 0 0 1px rgba(244, 186, 135, 0.45);
+}
+.btn-danger-ghost:hover {
+  background: rgba(244, 186, 135, 0.2);
 }
 </style>
   </head>

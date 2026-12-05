@@ -1217,3 +1217,110 @@ class StockCycleRepository:
                 reference_date=_to_date(row["reference_date"]),
             )
             return stock, cycle, str(row["watchlist_name"] or "Watchlist 1")
+
+    def bulk_delete_cycles(
+        self,
+        cycle_ids: Sequence[int],
+        user_id: Optional[int] = None,
+    ) -> int:
+        """
+        Deletes multiple cycles in one database transaction (chunked for SQLite/Postgres
+        parameter limits) and removes any orphaned stocks with zero remaining cycles.
+        Strictly enforces `user_id` ownership.
+        """
+        clean_ids = sorted({int(cid) for cid in cycle_ids if cid is not None})
+        if not clean_ids:
+            return 0
+
+        deleted = 0
+        chunk_size = 400
+        with self.db.get_connection() as conn:
+            cur = conn.cursor()
+            for i in range(0, len(clean_ids), chunk_size):
+                chunk = clean_ids[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                if user_id is not None:
+                    cur.execute(
+                        f"""
+                        DELETE FROM cycles
+                        WHERE id IN ({placeholders})
+                          AND stock_id IN (SELECT id FROM stocks WHERE user_id = ?)
+                        """,
+                        (*chunk, user_id),
+                    )
+                else:
+                    cur.execute(
+                        f"DELETE FROM cycles WHERE id IN ({placeholders})",
+                        tuple(chunk),
+                    )
+                deleted += max(0, cur.rowcount or 0)
+
+            # Remove orphaned stocks that no longer have any cycles in any watchlist
+            if user_id is not None:
+                cur.execute(
+                    """
+                    DELETE FROM stocks
+                    WHERE user_id = ?
+                      AND id NOT IN (SELECT DISTINCT stock_id FROM cycles)
+                    """,
+                    (user_id,),
+                )
+            else:
+                cur.execute(
+                    "DELETE FROM stocks WHERE id NOT IN (SELECT DISTINCT stock_id FROM cycles)"
+                )
+            conn.commit()
+        return deleted
+
+    def clear_watchlist_cycles(
+        self,
+        watchlist_id: Optional[int],
+        user_id: Optional[int] = None,
+    ) -> int:
+        """
+        Removes all cycles inside a single watchlist (e.g. Watchlist 1) in one fast SQL
+        query without deleting the watchlist tab itself, and cleans up orphaned stocks.
+        """
+        with self.db.get_connection() as conn:
+            cur = conn.cursor()
+            if watchlist_id is not None:
+                if user_id is not None:
+                    cur.execute(
+                        """
+                        DELETE FROM cycles
+                        WHERE watchlist_id = ?
+                          AND stock_id IN (SELECT id FROM stocks WHERE user_id = ?)
+                        """,
+                        (int(watchlist_id), user_id),
+                    )
+                else:
+                    cur.execute("DELETE FROM cycles WHERE watchlist_id = ?", (int(watchlist_id),))
+            else:
+                if user_id is not None:
+                    cur.execute(
+                        """
+                        DELETE FROM cycles
+                        WHERE stock_id IN (SELECT id FROM stocks WHERE user_id = ?)
+                        """,
+                        (user_id,),
+                    )
+                else:
+                    cur.execute("DELETE FROM cycles")
+
+            deleted = max(0, cur.rowcount or 0)
+
+            if user_id is not None:
+                cur.execute(
+                    """
+                    DELETE FROM stocks
+                    WHERE user_id = ?
+                      AND id NOT IN (SELECT DISTINCT stock_id FROM cycles)
+                    """,
+                    (user_id,),
+                )
+            else:
+                cur.execute(
+                    "DELETE FROM stocks WHERE id NOT IN (SELECT DISTINCT stock_id FROM cycles)"
+                )
+            conn.commit()
+        return deleted

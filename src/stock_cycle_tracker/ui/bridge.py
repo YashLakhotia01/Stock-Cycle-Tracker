@@ -410,6 +410,25 @@ def _handle_delete_stock(session: rio.Session, payload: dict[str, Any]) -> dict[
     return {"ok": True}
 
 
+def _handle_bulk_delete_cycles(session: rio.Session, payload: dict[str, Any]) -> dict[str, Any]:
+    user = _require_user(session)
+    raw_ids = payload.get("ids") or []
+    if not isinstance(raw_ids, list) or not raw_ids:
+        raise ValueError("No rows selected.")
+    cycle_ids = [int(x) for x in raw_ids if x is not None]
+    container = ServiceContainer.get()
+    deleted = container.cycle_service.bulk_delete_cycles(cycle_ids, user_id=user.id)
+    return {"deleted": deleted}
+
+
+def _handle_clear_watchlist(session: rio.Session, payload: dict[str, Any]) -> dict[str, Any]:
+    user = _require_user(session)
+    watchlist_id = _optional_int(payload.get("watchlistId"))
+    container = ServiceContainer.get()
+    deleted = container.cycle_service.clear_watchlist(watchlist_id, user_id=user.id)
+    return {"deleted": deleted}
+
+
 def _handle_chart(session: rio.Session, payload: dict[str, Any]) -> dict[str, Any]:
     user = _require_user(session)
     symbol = str(payload.get("symbol", "")).strip().upper()
@@ -639,6 +658,8 @@ _HANDLERS: dict[str, Callable[[rio.Session, dict[str, Any]], dict[str, Any]]] = 
     "resolveDate": _handle_resolve_date,
     "deleteCycle": _handle_delete_cycle,
     "deleteStock": _handle_delete_stock,
+    "bulkDeleteCycles": _handle_bulk_delete_cycles,
+    "clearWatchlist": _handle_clear_watchlist,
     "chart": _handle_chart,
     "alerts": _handle_alerts,
     "addAlert": _handle_add_alert,
