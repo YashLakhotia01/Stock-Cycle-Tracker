@@ -1,10 +1,11 @@
-"""Excel import, parsing, validation, and analytical export service."""
+"""Excel & CSV import (strictly append-only), NSE ticker extraction, date parsing, and export."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import io
+import logging
 from pathlib import Path
 import re
 from typing import Any, List, Optional, Sequence, Tuple, Union
@@ -18,6 +19,8 @@ import pandas as pd
 from stock_cycle_tracker.domain.models import CycleAnalysis
 from stock_cycle_tracker.services.cycle_service import CycleService
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass
 class ExcelRowData:
@@ -25,6 +28,8 @@ class ExcelRowData:
     stock_name: str
     reference_date: date
     raw_date_str: str
+    company_name: str = ""
+    watchlist_name: Optional[str] = None
 
 
 @dataclass
@@ -44,12 +49,11 @@ class ExcelImportResult:
 
 
 def convert_google_sheets_url(url: str) -> str:
-    """Converts a public Google Sheets / Google Docs share URL into a direct XLSX download URL."""
     url = url.strip()
-    match = re.search(r'/spreadsheets/d/([a-zA-Z0-9-_]+)', url)
+    match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", url)
     if match:
         doc_id = match.group(1)
-        gid_match = re.search(r'[#&?]gid=([0-9]+)', url)
+        gid_match = re.search(r"[#&?]gid=([0-9]+)", url)
         export_url = f"https://docs.google.com/spreadsheets/d/{doc_id}/export?format=xlsx"
         if gid_match:
             export_url += f"&gid={gid_match.group(1)}"
@@ -57,49 +61,141 @@ def convert_google_sheets_url(url: str) -> str:
     return url
 
 
-class ExcelService:
-    """Handles Excel file ingestion, row validation, URL downloads, and 18-column analytical exports."""
+def extract_symbol_and_company(raw_name: str, raw_symbol: str = "") -> Tuple[str, str]:
+    """
+    Extracts (symbol_query, company_name) cleanly from Excel cells.
+    Supports:
+      - Separate Symbol + Stock Name columns: ("HDFC Bank Ltd", "HDFCBANK") -> ("HDFCBANK", "HDFC Bank Ltd")
+      - Embedded parentheses: "HDFC Bank (HDFCBANK)" or "HDFC Bank (NSE: HDFCBANK)" -> ("HDFCBANK", "HDFC Bank")
+      - Dash / Pipe separator: "HDFC Bank - HDFCBANK" or "HDFCBANK - HDFC Bank" -> ("HDFCBANK", "HDFC Bank")
+      - Plain ticker or company name: "HDFCBANK" -> ("HDFCBANK", "")
+    """
+    sym_text = raw_symbol.strip()
+    name_text = raw_name.strip()
 
-    STOCK_COL_VARIANTS = ["stock name", "stock", "stock symbol", "symbol", "instrument"]
-    DATE_COL_VARIANTS = ["reference date", "date", "ld", "last date", "ref date", "research date"]
+    def _clean_sym(s: str) -> str:
+        s = re.sub(r"^(NSE|BSE|BOM)\s*[:\-]\s*", "", s.strip(), flags=re.IGNORECASE)
+        s = re.sub(r"\.(NS|BO|NSE|BSE)$", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"\-EQ$", "", s, flags=re.IGNORECASE)
+        return s.strip().upper()
+
+    if sym_text:
+        return _clean_sym(sym_text), name_text
+
+    paren_match = re.search(r"\(([^()]{1,30})\)\s*$", name_text)
+    if paren_match:
+        inside = _clean_sym(paren_match.group(1))
+        before = name_text[: paren_match.start()].strip(" -|:,")
+        if re.match(r"^[A-Z0-9&\-]+$", inside):
+            return inside, before
+
+    sep_match = re.split(r"\s+[\-\|\u2013\u2014:]\s+", name_text, maxsplit=1)
+    if len(sep_match) == 2:
+        left, right = sep_match[0].strip(), sep_match[1].strip()
+        left_c, right_c = _clean_sym(left), _clean_sym(right)
+        if re.match(r"^[A-Z0-9&\-]+$", right_c) and " " not in right_c and (" " in left or len(left) > len(right_c)):
+            return right_c, left
+        if re.match(r"^[A-Z0-9&\-]+$", left_c) and " " not in left_c and (" " in right or len(right) > len(left_c)):
+            return left_c, right
+
+    cleaned = _clean_sym(name_text)
+    if " " not in cleaned and re.match(r"^[A-Z0-9&\-]+$", cleaned):
+        return cleaned, ""
+    return name_text, name_text
+
+
+class ExcelService:
+    """Handles Excel/CSV ingestion (append-only) and full analytical export."""
+
+    SYMBOL_COL_VARIANTS = [
+        "nse symbol", "nse ticker", "symbol", "ticker", "stock symbol",
+        "nse", "nse code", "bse code", "scrip code", "trading symbol",
+    ]
+    STOCK_COL_VARIANTS = [
+        "stock name", "stock", "company", "company name", "instrument",
+        "script", "scrip", "security", "name",
+        "stock symbol", "symbol", "ticker", "nse symbol", "bse code",
+    ]
+    DATE_COL_VARIANTS = [
+        "reference date", "date", "ld", "last date", "ref date",
+        "research date", "anchor date", "cycle date", "listing date",
+        "entry date", "start date", "buy date", "high date",
+    ]
+    WATCHLIST_COL_VARIANTS = [
+        "watchlist", "watchlist name", "list", "group", "bucket group",
+    ]
+
+    @staticmethod
+    def _excel_serial_to_date(serial: float) -> Optional[date]:
+        if 25000 <= serial <= 75000:
+            try:
+                return date(1899, 12, 30) + timedelta(days=int(serial))
+            except Exception:
+                return None
+        return None
 
     def _parse_date(self, val: Any) -> Optional[date]:
-        if val is None or pd.isna(val):
+        if val is None or (not isinstance(val, (date, datetime)) and pd.isna(val)):
             return None
         if isinstance(val, (datetime, pd.Timestamp)):
             return val.date()
         if isinstance(val, date):
             return val
 
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return self._excel_serial_to_date(float(val))
+
         val_str = str(val).strip()
-        if not val_str:
+        if not val_str or val_str.lower() in ("nan", "nat", "none", "null", "-"):
             return None
 
-        # Common format attempts
+        if re.match(r"^\d{5}(\.0+)?$", val_str):
+            serial_dt = self._excel_serial_to_date(float(val_str))
+            if serial_dt:
+                return serial_dt
+
+        val_str = val_str.replace("\u00a0", " ")
+        val_str = re.sub(r"[\u2013\u2014]", "-", val_str)
+        val_str = re.sub(r"(\d+)(st|nd|rd|th)\b", r"\1", val_str, flags=re.IGNORECASE)
+        val_str = re.sub(r"\s+", " ", val_str).strip()
+
+        date_only = re.sub(
+            r"[T\s]+\d{1,2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$",
+            "",
+            val_str,
+        ).strip()
+
         formats = [
-            "%d-%b-%Y", "%d-%b-%y", "%d-%B-%Y", "%d-%m-%Y", "%Y-%m-%d",
-            "%d/%m/%Y", "%m/%d/%Y", "%d.%m.%Y", "%Y/%m/%d"
+            "%d-%b-%Y", "%d-%b-%y", "%d-%B-%Y", "%d-%B-%y",
+            "%d %b %Y", "%d %B %Y", "%d %b %y", "%d %B %y",
+            "%d-%m-%Y", "%d-%m-%y", "%Y-%m-%d",
+            "%d/%m/%Y", "%d/%m/%y", "%d.%m.%Y", "%d.%m.%y",
+            "%Y/%m/%d", "%Y.%m.%d",
+            "%b %d, %Y", "%B %d, %Y", "%b %d %Y", "%B %d %Y",
+            "%d %b, %Y", "%d %B, %Y",
+            "%m/%d/%Y", "%m-%d-%Y",
         ]
-        for fmt in formats:
-            try:
-                return datetime.strptime(val_str, fmt).date()
-            except ValueError:
-                pass
+        for candidate in (date_only, val_str):
+            for fmt in formats:
+                try:
+                    return datetime.strptime(candidate, fmt).date()
+                except ValueError:
+                    pass
 
         try:
-            parsed = pd.to_datetime(val_str, errors="coerce")
+            parsed = pd.to_datetime(date_only, dayfirst=True, errors="coerce")
             if pd.notna(parsed):
-                return parsed.date()
+                dt = parsed.date()
+                if 1990 <= dt.year <= date.today().year + 1:
+                    return dt
         except Exception:
             pass
 
         return None
 
     def validate_and_parse_url(self, raw_url: str) -> ExcelImportResult:
-        """Fetches an Excel file from a Google Sheets public link or HTTP URL and parses it."""
         result = ExcelImportResult()
         clean_url = convert_google_sheets_url(raw_url.strip())
-
         try:
             req = urllib.request.Request(
                 clean_url,
@@ -109,8 +205,24 @@ class ExcelService:
                 content_bytes = resp.read()
                 return self.validate_and_parse_upload(content_bytes)
         except Exception as e:
-            result.warnings.append(f"Failed to download Excel file from URL ({e}). Ensure the link has public view access.")
+            result.warnings.append(
+                f"Failed to download file from URL ({e}). Ensure the link has public view access."
+            )
             return result
+
+    @staticmethod
+    def _read_dataframe(file_input: Union[str, Path, bytes, io.BytesIO]) -> pd.DataFrame:
+        if isinstance(file_input, (str, Path)):
+            path_str = str(file_input)
+            if path_str.lower().endswith(".csv"):
+                return pd.read_csv(path_str)
+            return pd.read_excel(path_str)
+
+        raw_bytes = file_input if isinstance(file_input, bytes) else file_input.getvalue()
+        try:
+            return pd.read_excel(io.BytesIO(raw_bytes))
+        except Exception:
+            return pd.read_csv(io.BytesIO(raw_bytes))
 
     def validate_and_parse_upload(
         self,
@@ -119,89 +231,121 @@ class ExcelService:
         result = ExcelImportResult()
 
         try:
-            if isinstance(file_input, (str, Path)):
-                # If it's a URL string
-                if str(file_input).startswith("http://") or str(file_input).startswith("https://"):
-                    return self.validate_and_parse_url(str(file_input))
-                df = pd.read_excel(file_input)
-            elif isinstance(file_input, bytes):
-                df = pd.read_excel(io.BytesIO(file_input))
-            else:
-                df = pd.read_excel(file_input)
+            if isinstance(file_input, (str, Path)) and (
+                str(file_input).startswith("http://") or str(file_input).startswith("https://")
+            ):
+                return self.validate_and_parse_url(str(file_input))
+            df = self._read_dataframe(file_input)
         except Exception as e:
-            result.warnings.append(f"Failed to read Excel file: {e}")
+            result.warnings.append(f"Failed to read file: {e}. Upload a valid .xlsx, .xls, or .csv file.")
             return result
 
+        df = df.dropna(how="all")
         if df.empty:
-            result.warnings.append("The uploaded Excel sheet is empty.")
+            result.warnings.append("The uploaded sheet is empty.")
             return result
 
-        # Identify required columns
-        stock_col = None
-        date_col = None
+        col_map = {re.sub(r"\s+", " ", str(c).strip().lower()): c for c in df.columns}
 
-        col_map = {str(c).strip().lower(): c for c in df.columns}
-        for variant in self.STOCK_COL_VARIANTS:
-            if variant in col_map:
-                stock_col = col_map[variant]
-                break
+        symbol_col = next((col_map[v] for v in self.SYMBOL_COL_VARIANTS if v in col_map), None)
+        stock_col = next((col_map[v] for v in self.STOCK_COL_VARIANTS if v in col_map), None)
+        date_col = next((col_map[v] for v in self.DATE_COL_VARIANTS if v in col_map), None)
+        watchlist_col = next((col_map[v] for v in self.WATCHLIST_COL_VARIANTS if v in col_map), None)
 
-        for variant in self.DATE_COL_VARIANTS:
-            if variant in col_map:
-                date_col = col_map[variant]
-                break
+        if not symbol_col:
+            for norm, orig in col_map.items():
+                if any(k in norm for k in ("symbol", "ticker", "nse")):
+                    symbol_col = orig
+                    break
+        if not stock_col:
+            for norm, orig in col_map.items():
+                if any(k in norm for k in ("stock", "company", "scrip", "script", "symbol", "ticker")):
+                    stock_col = orig
+                    break
+        if not date_col:
+            for norm, orig in col_map.items():
+                if "date" in norm or norm == "ld":
+                    date_col = orig
+                    break
 
-        if not stock_col or not date_col:
+        if (not stock_col and not symbol_col) or not date_col:
             result.warnings.append(
                 f"Missing required columns. Found: {list(df.columns)}. "
-                "Expected at least 'Stock Name' and 'Reference Date'."
+                "Please include 'Stock Name' (and optionally 'NSE Symbol') plus 'Reference Date'."
             )
             return result
 
         result.total_rows = len(df)
         today = date.today()
-        seen_pairs = set()
+        seen_keys = set()
 
         for idx, row in df.iterrows():
-            row_num = idx + 2  # 1-indexed plus header
-            raw_stock = row[stock_col]
+            row_num = int(idx) + 2
+            raw_name = row[stock_col] if stock_col else None
+            raw_sym = row[symbol_col] if (symbol_col and symbol_col != stock_col) else None
             raw_date = row[date_col]
+            raw_wl = row[watchlist_col] if watchlist_col else None
 
-            # Validate stock string
-            stock_str = "" if (raw_stock is None or pd.isna(raw_stock)) else str(raw_stock).strip().upper()
-            if not stock_str:
+            name_str = "" if (raw_name is None or pd.isna(raw_name)) else str(raw_name).strip()
+            sym_str = "" if (raw_sym is None or pd.isna(raw_sym)) else str(raw_sym).strip()
+
+            if not name_str and not sym_str:
                 result.invalid_rows.append(
-                    ExcelRowError(row_num, str(raw_stock), str(raw_date), "Stock name is empty.")
+                    ExcelRowError(row_num, "", str(raw_date), f"Row {row_num}: Stock name/symbol is empty.")
                 )
                 continue
 
-            # Validate reference date
+            extracted_sym, extracted_company = extract_symbol_and_company(name_str, sym_str)
+            if not extracted_sym:
+                result.invalid_rows.append(
+                    ExcelRowError(row_num, name_str, str(raw_date), f"Row {row_num}: Could not read stock symbol.")
+                )
+                continue
+
             parsed_dt = self._parse_date(raw_date)
             if not parsed_dt:
                 result.invalid_rows.append(
-                    ExcelRowError(row_num, stock_str, str(raw_date), "Invalid or unparseable date format.")
+                    ExcelRowError(
+                        row_num,
+                        extracted_sym,
+                        str(raw_date),
+                        f"Row {row_num} ({extracted_sym}): Could not read date '{raw_date}'. Use formats like 04-Jun-2024 or 04/06/2024.",
+                    )
                 )
                 continue
 
             if parsed_dt > today:
                 result.invalid_rows.append(
-                    ExcelRowError(row_num, stock_str, str(raw_date), "Reference date cannot be in the future.")
+                    ExcelRowError(row_num, extracted_sym, str(raw_date), f"Row {row_num} ({extracted_sym}): Reference date cannot be in the future.")
                 )
                 continue
 
-            # Check duplicate within file
-            pair_key = (stock_str, parsed_dt)
-            if pair_key in seen_pairs:
-                result.warnings.append(f"Row {row_num}: Duplicate stock cycle ({stock_str}, {parsed_dt}) ignored.")
+            if parsed_dt.year < 1990:
+                result.invalid_rows.append(
+                    ExcelRowError(row_num, extracted_sym, str(raw_date), f"Row {row_num} ({extracted_sym}): Reference date must be after 1990.")
+                )
                 continue
-            seen_pairs.add(pair_key)
+
+            wl_name = (
+                None
+                if (raw_wl is None or pd.isna(raw_wl) or not str(raw_wl).strip())
+                else str(raw_wl).strip()
+            )
+
+            pair_key = (extracted_sym.upper(), parsed_dt, wl_name or "")
+            if pair_key in seen_keys:
+                result.warnings.append(f"Row {row_num}: Duplicate ({extracted_sym}, {parsed_dt}) skipped.")
+                continue
+            seen_keys.add(pair_key)
 
             result.valid_rows.append(
                 ExcelRowData(
                     row_index=row_num,
-                    stock_name=stock_str,
+                    stock_name=extracted_sym,
                     reference_date=parsed_dt,
                     raw_date_str=str(raw_date),
+                    company_name=extracted_company,
+                    watchlist_name=wl_name,
                 )
             )
 
@@ -211,39 +355,58 @@ class ExcelService:
         self,
         cycle_service: CycleService,
         valid_rows: List[ExcelRowData],
+        user_id: Optional[int] = None,
+        watchlist_id: Optional[int] = None,
     ) -> Tuple[int, List[CycleAnalysis]]:
-        """Imports valid rows into repository and computes cycle analyses."""
+        """
+        Strictly append-only import: adds new rows and skips duplicates.
+        Never wipes or overwrites existing stocks in Watchlist 1 or any other watchlist.
+        """
         imported_count = 0
         analyses: List[CycleAnalysis] = []
 
         for item in valid_rows:
             try:
+                target_wl_id = watchlist_id
+                if item.watchlist_name:
+                    wl = cycle_service.repo.get_or_create_watchlist_by_name(
+                        item.watchlist_name, user_id=user_id
+                    )
+                    target_wl_id = wl.id
+
                 _, _, analysis = cycle_service.add_stock_cycle(
                     query=item.stock_name,
                     reference_date=item.reference_date,
+                    company_name=item.company_name,
+                    user_id=user_id,
+                    watchlist_id=target_wl_id,
                 )
                 analyses.append(analysis)
                 imported_count += 1
             except Exception as e:
-                pass
+                logger.warning(f"Failed to import row {item.row_index} ({item.stock_name}, {item.reference_date}): {e}")
 
         return imported_count, analyses
+
+    @staticmethod
+    def _format_last_touch_date(item: CycleAnalysis) -> str:
+        if item.last_touched_ref_high_date is None:
+            return "NA"
+        dt_str = item.last_touched_ref_high_date.strftime("%d-%b-%Y")
+        return dt_str if item.ref_high_retested else f"{dt_str} (LD)"
 
     def export_analyses_to_excel(
         self,
         analyses: Sequence[CycleAnalysis],
         output_target: Optional[Union[str, Path, io.BytesIO]] = None,
     ) -> bytes:
-        """
-        Exports calculated cycle analyses into a complete 18-column Excel spreadsheet.
-        """
         wb = openpyxl.Workbook()
         ws = wb.active
         ws.title = "Cycle Analysis"
 
-        # 18 Standard Specification Columns
         headers = [
             "S.No.",
+            "Watchlist",
             "Stock Name",
             "Company Name",
             "Cycle",
@@ -258,13 +421,14 @@ class ExcelService:
             "Calculation Date",
             "% Change",
             "Bucket",
+            "Last Touched LD High",
+            "Days Since Touch",
             "Cycle Start",
             "Cycle End",
             "Data Source",
             "Last Data Refresh",
         ]
 
-        # Header styling
         header_font = Font(name="Segoe UI", size=11, bold=True, color="FFFFFF")
         header_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
         header_alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -273,20 +437,23 @@ class ExcelService:
         border_thin = Side(border_style="thin", color="E2E8F0")
         data_border = Border(top=border_thin, left=border_thin, right=border_thin, bottom=border_thin)
 
-        # Write headers
         ws.append(headers)
         for col_num in range(1, len(headers) + 1):
             cell = ws.cell(row=1, column=col_num)
             cell.font = header_font
             cell.fill = header_fill
             cell.alignment = header_alignment
-
         ws.row_dimensions[1].height = 28
 
-        # Write data rows
         for idx, item in enumerate(analyses, start=1):
+            days_val: Any = (
+                item.days_since_ref_high_touch
+                if item.days_since_ref_high_touch is not None
+                else "NA"
+            )
             row_data = [
                 idx,
+                item.watchlist_name or "Watchlist 1",
                 item.stock_symbol,
                 item.company_name,
                 f"Cycle {item.cycle_number}",
@@ -301,6 +468,8 @@ class ExcelService:
                 item.calculation_date.strftime("%d-%b-%Y"),
                 item.percentage_change / 100.0,
                 item.bucket,
+                self._format_last_touch_date(item),
+                days_val,
                 item.cycle_start_date.strftime("%d-%b-%Y"),
                 item.cycle_end_date.strftime("%d-%b-%Y"),
                 item.data_source,
@@ -310,33 +479,26 @@ class ExcelService:
             row_idx = idx + 1
             ws.row_dimensions[row_idx].height = 20
 
-            # Formatting
             for col_num in range(1, len(headers) + 1):
                 c = ws.cell(row=row_idx, column=col_num)
                 c.font = data_font
                 c.border = data_border
-                if col_num in (1, 4, 8, 11, 14, 17):
+                if col_num in (1, 5, 9, 13, 14, 17, 18):
                     c.alignment = Alignment(horizontal="center", vertical="center")
-                elif col_num in (9, 10):
+                elif col_num in (10, 11, 12):
                     c.number_format = "₹#,##0.00"
                     c.alignment = Alignment(horizontal="right", vertical="center")
-                elif col_num == 13:
+                elif col_num == 15:
                     c.number_format = "+0.00%;-0.00%;0.00%"
                     c.alignment = Alignment(horizontal="right", vertical="center")
                 else:
                     c.alignment = Alignment(horizontal="left", vertical="center")
 
-        # Auto column width
         for col in ws.columns:
-            max_len = 0
+            max_len = max((len(str(cell.value or "")) for cell in col), default=0)
             col_letter = get_column_letter(col[0].column)
-            for cell in col:
-                val_str = str(cell.value or "")
-                if len(val_str) > max_len:
-                    max_len = len(val_str)
             ws.column_dimensions[col_letter].width = max(max_len + 4, 12)
 
-        # Output
         bio = io.BytesIO()
         wb.save(bio)
         content_bytes = bio.getvalue()

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stock-cycle-tracker"
-version = "1.0.0"
+version = "1.1.0"
 description = "Research-driven Stock Cycle Tracker with Rio UI"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,6 +19,7 @@ dependencies = [
     "yfinance>=0.2.35",
     "pydantic>=2.0.0",
     "sqlalchemy>=2.0.0",
+    "psycopg[binary]>=3.1.0",
 ]
 
 [project.optional-dependencies]

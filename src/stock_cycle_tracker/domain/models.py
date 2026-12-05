@@ -64,10 +64,21 @@ class Stock:
 
 
 @dataclass
+class Watchlist:
+    """Named watchlist scoped to a user account."""
+    name: str
+    user_id: Optional[int] = None
+    id: Optional[int] = None
+    is_primary: bool = False
+    created_at: datetime = field(default_factory=utc_now)
+
+
+@dataclass
 class Cycle:
     """Cycle research date configuration."""
     reference_date: date  # Original user research date (LD)
     stock_id: Optional[int] = None
+    watchlist_id: Optional[int] = None
     cycle_number: int = 1
     id: Optional[int] = None
     created_at: datetime = field(default_factory=utc_now)
@@ -109,3 +120,9 @@ class CycleAnalysis:
     last_data_refresh: datetime = field(default_factory=utc_now)
     is_fallback_or_stale: bool = False
     cycle_status: CycleStatus = CycleStatus.ACTIVE
+    watchlist_id: Optional[int] = None
+    watchlist_name: str = ""
+    # Last LD High touch tracking (intraday range + gap-up + gap-down)
+    last_touched_ref_high_date: Optional[date] = None
+    days_since_ref_high_touch: Optional[int] = None
+    ref_high_retested: bool = False

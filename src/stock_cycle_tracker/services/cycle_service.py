@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
+from datetime import date, timedelta
 import json
 import logging
 import re
@@ -15,8 +17,6 @@ from stock_cycle_tracker.domain.models import (
     Cycle,
     CycleAnalysis,
     ExchangePreference,
-    NormalizedOHLC,
-    PriceType,
     Stock,
 )
 from stock_cycle_tracker.providers.base import MarketDataProvider
@@ -27,22 +27,17 @@ logger = logging.getLogger(__name__)
 
 
 def sanitize_stock_query(query: str) -> str:
-    """Sanitizes raw user input into a clean stock query string."""
     if not query:
         return ""
     q = query.strip()
-    q = re.sub(r'[\'\"`,;:]', '', q)
-    q = re.sub(r'^(NSE|BSE|BOM|INDEX|EQUITY)\s*[:\-\s]\s*', '', q, flags=re.IGNORECASE)
-    q = re.sub(r'\.(NS|BO|BSE|NSE)$', '', q, flags=re.IGNORECASE)
-    q = re.sub(r'\-EQ$', '', q, flags=re.IGNORECASE)
+    q = re.sub(r"[\'\"`,;:]", "", q)
+    q = re.sub(r"^(NSE|BSE|BOM|INDEX|EQUITY)\s*[:\-\s]\s*", "", q, flags=re.IGNORECASE)
+    q = re.sub(r"\.(NS|BO|BSE|NSE)$", "", q, flags=re.IGNORECASE)
+    q = re.sub(r"\-EQ$", "", q, flags=re.IGNORECASE)
     return q.strip()
 
 
 def search_indian_stock_online(query: str) -> Optional[Tuple[str, str, ExchangePreference]]:
-    """
-    Searches Yahoo Finance API to resolve company names/tickers into valid NSE/BSE stocks.
-    Returns (clean_symbol, company_name, exchange_preference) or None.
-    """
     clean_q = sanitize_stock_query(query)
     if not clean_q:
         return None
@@ -72,6 +67,8 @@ def search_indian_stock_online(query: str) -> Optional[Tuple[str, str, ExchangeP
 class CycleService:
     """
     Orchestrates repository, market data provider, and cycle calculation engine.
+    Supports per-user isolation, watchlists, full cycle CRUD (add/edit/delete),
+    incremental full-cycle OHLC caching, and parallel market data fetching.
     """
 
     def __init__(
@@ -79,111 +76,156 @@ class CycleService:
         repository: StockCycleRepository,
         provider: MarketDataProvider,
         engine: Optional[CycleEngine] = None,
+        max_workers: int = 8,
     ) -> None:
         self.repo = repository
         self.provider = provider if isinstance(provider, CachedMarketDataProvider) else CachedMarketDataProvider(provider)
         self.engine = engine or CycleEngine()
+        self.max_workers = max_workers
 
     def sanitize_and_resolve_stock(self, query: str, company_name: str = "") -> Stock:
-        """
-        Sanitizes input, checks provider and online search API to ensure valid stock entity.
-        Raises ValueError if stock cannot be identified.
-        """
         clean_q = sanitize_stock_query(query)
         if not clean_q:
             raise ValueError("Please provide a non-empty stock ticker or company name.")
 
-        # 1. Try resolving via market provider (NSE / BSE / YFinance)
         resolved_stock = self.provider.resolve_stock(clean_q)
         if resolved_stock:
+            if company_name.strip() and (
+                not resolved_stock.company_name
+                or resolved_stock.company_name.upper() == resolved_stock.symbol.upper()
+            ):
+                resolved_stock.company_name = company_name.strip()
             return resolved_stock
 
-        # 2. Try online search API if direct resolution failed (e.g. user typed "Tata Motors" or "Reliance")
         search_res = search_indian_stock_online(clean_q)
         if search_res:
             sym, name, exch = search_res
             return Stock(
                 symbol=sym,
-                company_name=name,
+                company_name=company_name.strip() or name,
                 preferred_exchange=exch,
                 nse_symbol=sym if exch == ExchangePreference.NSE else None,
                 bse_code=sym if exch == ExchangePreference.BSE else None,
             )
 
-        # 3. If looks like a valid alphanumeric ticker, construct standard stock record
-        if re.match(r'^[A-Z0-9&\-]+$', clean_q.upper()):
+        if re.match(r"^[A-Z0-9&\-]+$", clean_q.upper()):
             return Stock(
                 symbol=clean_q.upper(),
                 company_name=company_name.strip() or clean_q.upper(),
                 preferred_exchange=ExchangePreference.NSE,
             )
 
-        raise ValueError(f"Could not find a valid Indian stock for '{query}'. Please check the symbol (e.g. RELIANCE, TCS, INFY).")
+        raise ValueError(
+            f"Could not find a valid Indian stock for '{query}'. Please check the symbol (e.g. RELIANCE, TCS, INFY)."
+        )
 
     def add_stock_cycle(
         self,
         query: str,
         reference_date: date,
         company_name: str = "",
+        user_id: Optional[int] = None,
+        watchlist_id: Optional[int] = None,
     ) -> Tuple[Stock, Cycle, CycleAnalysis]:
-        """
-        Resolves stock, persists stock and cycle in database, and computes initial cycle analysis.
-        """
         if reference_date > date.today():
             raise ValueError(f"Research date ({reference_date.strftime('%d-%b-%Y')}) cannot be in the future.")
         if reference_date.year < 1990:
             raise ValueError(f"Research date ({reference_date.strftime('%d-%b-%Y')}) must be after 1990.")
 
-        # 1. Resolve stock via sanitized resolver
         resolved_stock = self.sanitize_and_resolve_stock(query, company_name)
-
-        # 2. Persist stock
-        stock = self.repo.create_or_get_stock(resolved_stock)
-
-        # 3. Add cycle record
+        stock = self.repo.create_or_get_stock(resolved_stock, user_id=user_id)
         cycle = self.repo.add_cycle(
             stock_id=stock.id,
             reference_date=reference_date,
+            user_id=user_id,
+            watchlist_id=watchlist_id,
         )
 
-        # 4. Perform initial calculation
         analysis = self._compute_cycle_analysis(stock, cycle)
         self.repo.save_snapshot(analysis, cycle_id=cycle.id)
-
         return stock, cycle, analysis
+
+    def update_cycle(
+        self,
+        cycle_id: int,
+        new_reference_date: date,
+        user_id: Optional[int] = None,
+    ) -> Optional[Cycle]:
+        if new_reference_date > date.today():
+            raise ValueError(f"Research date ({new_reference_date.strftime('%d-%b-%Y')}) cannot be in the future.")
+        if new_reference_date.year < 1990:
+            raise ValueError(f"Research date ({new_reference_date.strftime('%d-%b-%Y')}) must be after 1990.")
+        return self.repo.update_cycle_date(cycle_id, new_reference_date, user_id=user_id)
 
     def delete_cycle(self, cycle_id: int, user_id: Optional[int] = None) -> bool:
         return self.repo.delete_cycle(cycle_id, user_id=user_id)
 
-    def delete_stock(self, stock_id: int, user_id: Optional[int] = None) -> bool:
-        return self.repo.delete_stock(stock_id, user_id=user_id)
+    def delete_stock(
+        self,
+        stock_id: int,
+        user_id: Optional[int] = None,
+        watchlist_id: Optional[int] = None,
+    ) -> bool:
+        return self.repo.delete_stock(stock_id, user_id=user_id, watchlist_id=watchlist_id)
 
-    def list_all_stocks(self) -> List[Stock]:
-        return self.repo.list_stocks()
+    def list_all_stocks(self, user_id: Optional[int] = None) -> List[Stock]:
+        return self.repo.list_stocks(user_id=user_id)
 
     def get_dashboard_analyses(
         self,
         as_of_date: Optional[date] = None,
         force_refresh: bool = False,
+        user_id: Optional[int] = None,
+        watchlist_id: Optional[int] = None,
     ) -> List[CycleAnalysis]:
-        """
-        Fetches all registered stock cycles, batches OHLC retrieval, and calculates analyses.
-        """
         if force_refresh and isinstance(self.provider, CachedMarketDataProvider):
             self.provider.clear_cache()
 
-        stock_cycles = self.repo.list_all_cycles()
+        stock_cycles = self.repo.list_all_cycles(user_id=user_id, watchlist_id=watchlist_id)
         if not stock_cycles:
             return []
 
-        analyses: List[CycleAnalysis] = []
-        for stock, cycle in stock_cycles:
+        wl_names = {
+            wl.id: wl.name for wl in self.repo.list_watchlists(user_id=user_id)
+        }
+
+        def _compute_one(idx: int, stock: Stock, cycle: Cycle) -> Tuple[int, Optional[CycleAnalysis]]:
             try:
                 analysis = self._compute_cycle_analysis(stock, cycle, as_of_date=as_of_date)
-                analyses.append(analysis)
-                self.repo.save_snapshot(analysis, cycle_id=cycle.id)
+                analysis = replace(
+                    analysis,
+                    watchlist_id=cycle.watchlist_id,
+                    watchlist_name=wl_names.get(cycle.watchlist_id, "Watchlist 1"),
+                )
+                return idx, analysis
             except Exception as e:
                 logger.error(f"Error computing analysis for {stock.symbol} cycle {cycle.cycle_number}: {e}")
+                return idx, None
+
+        results: List[Optional[CycleAnalysis]] = [None] * len(stock_cycles)
+
+        if len(stock_cycles) > 1:
+            workers = min(self.max_workers, len(stock_cycles))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [
+                    pool.submit(_compute_one, idx, stock, cycle)
+                    for idx, (stock, cycle) in enumerate(stock_cycles)
+                ]
+                for fut in as_completed(futures):
+                    idx, analysis = fut.result()
+                    results[idx] = analysis
+        else:
+            _, results[0] = _compute_one(0, stock_cycles[0][0], stock_cycles[0][1])
+
+        analyses = [a for a in results if a is not None]
+
+        if force_refresh:
+            for (stock, cycle), analysis in zip(stock_cycles, results):
+                if analysis is not None:
+                    try:
+                        self.repo.save_snapshot(analysis, cycle_id=cycle.id)
+                    except Exception:
+                        pass
 
         return analyses
 
@@ -191,20 +233,21 @@ class CycleService:
         self,
         symbol: str,
         lookback_days: int = 365,
+        user_id: Optional[int] = None,
+        watchlist_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """
-        Returns full detailed payload for a single stock: metadata, cycles, analyses, and OHLC bars for charting.
-        Reads cached history from repository for instantaneous rendering.
-        """
         sym = symbol.strip().upper()
-        stock = self.repo.get_stock(sym)
+        stock = self.repo.get_stock(sym, user_id=user_id)
         if not stock:
-            # Attempt to resolve via provider
             stock = self.provider.resolve_stock(sym)
             if not stock:
                 return {}
 
-        cycles = self.repo.list_cycles_for_stock(stock.id) if stock.id else []
+        cycles = (
+            self.repo.list_cycles_for_stock(stock.id, watchlist_id=watchlist_id)
+            if stock.id
+            else []
+        )
         analyses: List[CycleAnalysis] = []
         for c in cycles:
             try:
@@ -212,7 +255,6 @@ class CycleService:
             except Exception as e:
                 logger.error(f"Error computing cycle {c.cycle_number} for detail view: {e}")
 
-        # Fetch chart history: Check SQLite cache first for instant load
         end_date = date.today()
         start_date = end_date - timedelta(days=lookback_days)
         ohlc = list(self.repo.get_cached_ohlc(stock.symbol, start_date, end_date))
@@ -222,7 +264,6 @@ class CycleService:
             needs_provider_fetch = True
         else:
             earliest_cached = ohlc[0].date
-            # If requested start date is significantly earlier than earliest cached bar:
             if earliest_cached > start_date + timedelta(days=15):
                 needs_provider_fetch = True
             else:
@@ -236,9 +277,7 @@ class CycleService:
                 self.repo.save_cached_ohlc(stock.symbol, new_bars)
                 ohlc = list(self.repo.get_cached_ohlc(stock.symbol, start_date, end_date)) or new_bars
 
-        # Filter strictly to the requested timeframe
         ohlc = [b for b in ohlc if start_date <= b.date <= end_date]
-
         current_price, price_type, market_status = self.provider.get_current_price(stock)
 
         return {
@@ -261,33 +300,39 @@ class CycleService:
         active_year = self.engine.determine_active_cycle_year(cycle.reference_date, calc_date)
         recurring_ref_date, _ = self.engine.calculate_cycle_boundaries(cycle.reference_date, active_year)
 
-        # Request OHLC around reference date
         fetch_start = recurring_ref_date - timedelta(days=5)
         fetch_end = calc_date + timedelta(days=1)
 
-        # Check SQLite cache first
         ohlc = list(self.repo.get_cached_ohlc(stock.symbol, fetch_start, fetch_end))
-        
-        # Verify that we have bars covering the reference window around recurring_ref_date
-        has_ref_bars = any(recurring_ref_date <= b.date <= recurring_ref_date + timedelta(days=15) for b in ohlc)
-        if not has_ref_bars or not ohlc:
-            ref_window_start = recurring_ref_date - timedelta(days=5)
-            ref_window_end = recurring_ref_date + timedelta(days=15)
-            new_bars = list(self.provider.get_historical_ohlc(stock, ref_window_start, ref_window_end))
-            if new_bars:
-                self.repo.save_cached_ohlc(stock.symbol, new_bars)
-                # Re-query cached ohlc
-                ohlc = list(self.repo.get_cached_ohlc(stock.symbol, fetch_start, fetch_end))
-            elif not ohlc:
-                full_bars = list(self.provider.get_historical_ohlc(stock, fetch_start, fetch_end))
-                if full_bars:
-                    self.repo.save_cached_ohlc(stock.symbol, full_bars)
-                    ohlc = full_bars
+        has_ref_bars = any(
+            recurring_ref_date <= b.date <= recurring_ref_date + timedelta(days=15)
+            for b in ohlc
+        )
 
-        # Get current price
+        span_days = max(0, (calc_date - recurring_ref_date).days)
+        expected_min_bars = max(1, int(span_days * 0.45)) if span_days >= 10 else 1
+
+        if not has_ref_bars or len(ohlc) < expected_min_bars:
+            full_bars = list(self.provider.get_historical_ohlc(stock, fetch_start, fetch_end))
+            if full_bars:
+                self.repo.save_cached_ohlc(stock.symbol, full_bars)
+                ohlc = list(self.repo.get_cached_ohlc(stock.symbol, fetch_start, fetch_end)) or full_bars
+        elif ohlc:
+            latest_cached = ohlc[-1].date
+            if latest_cached < calc_date - timedelta(days=3):
+                tail_bars = list(
+                    self.provider.get_historical_ohlc(
+                        stock,
+                        latest_cached + timedelta(days=1),
+                        fetch_end,
+                    )
+                )
+                if tail_bars:
+                    self.repo.save_cached_ohlc(stock.symbol, tail_bars)
+                    ohlc = list(self.repo.get_cached_ohlc(stock.symbol, fetch_start, fetch_end))
+
         current_price, price_type, _ = self.provider.get_current_price(stock)
 
-        # Compute analysis
         return self.engine.compute_analysis(
             stock=stock,
             cycle=cycle,

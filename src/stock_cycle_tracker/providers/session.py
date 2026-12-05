@@ -12,11 +12,11 @@ from stock_cycle_tracker.domain.models import MarketSessionStatus
 class MarketSessionInspector:
     """
     Determines live market session status for Indian Stock Exchanges.
-    Standard equity trading hours: Monday - Friday, 09:15 to 15:30 IST.
+    Equity & CAS/F&O window: Monday - Friday, 09:15 to 15:45 IST.
     """
 
     MARKET_OPEN_TIME = time(9, 15)
-    MARKET_CLOSE_TIME = time(15, 30)
+    MARKET_CLOSE_TIME = time(15, 45)
     IST_TZ = zoneinfo.ZoneInfo("Asia/Kolkata")
 
     def __init__(self, calendar: TradingCalendar | None = None) -> None:
@@ -35,11 +35,9 @@ class MarketSessionInspector:
         curr_date = current_dt.date()
         curr_time = current_dt.time()
 
-        # Must be a trading day
         if not self.calendar.is_trading_day(curr_date):
             return False
 
-        # Must be within 09:15 and 15:30 IST
         return self.MARKET_OPEN_TIME <= curr_time <= self.MARKET_CLOSE_TIME
 
     def get_market_status(self, dt: datetime | None = None) -> MarketSessionStatus:
