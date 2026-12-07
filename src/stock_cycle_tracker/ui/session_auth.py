@@ -24,7 +24,7 @@ from stock_cycle_tracker.domain.user import User
 from stock_cycle_tracker.ui.state import ServiceContainer
 
 # How long a session stays valid.
-SESSION_TTL_DAYS = 30
+SESSION_TTL_DAYS = 365
 
 
 class SessionCookie(rio.UserSettings):

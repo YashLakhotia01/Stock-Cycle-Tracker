@@ -256,7 +256,18 @@ class DatabaseManager:
     CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
     CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
     CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
+    CREATE TABLE IF NOT EXISTS password_reset_otps (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        otp_hash TEXT NOT NULL,
+        attempts INTEGER DEFAULT 0,
+        used BOOLEAN DEFAULT FALSE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        expires_at TIMESTAMP NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_oauth_tickets_hash ON oauth_tickets(ticket_hash);
+    CREATE INDEX IF NOT EXISTS idx_password_reset_otps_user ON password_reset_otps(user_id);
     """
 
     POSTGRES_SCHEMA_STATEMENTS = [
@@ -408,7 +419,19 @@ class DatabaseManager:
         "CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)",
         "CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)",
         "CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash)",
+        """
+        CREATE TABLE IF NOT EXISTS password_reset_otps (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            otp_hash TEXT NOT NULL,
+            attempts INTEGER DEFAULT 0,
+            used BOOLEAN DEFAULT FALSE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            expires_at TIMESTAMP NOT NULL
+        )
+        """,
         "CREATE INDEX IF NOT EXISTS idx_oauth_tickets_hash ON oauth_tickets(ticket_hash)",
+        "CREATE INDEX IF NOT EXISTS idx_password_reset_otps_user ON password_reset_otps(user_id)",
     ]
 
     def __init__(self, db_path: Optional[str | Path] = None) -> None:

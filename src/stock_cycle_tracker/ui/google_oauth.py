@@ -95,6 +95,7 @@ def redeem_oauth_ticket(raw_ticket: str) -> Optional[User]:
 
 def attach_google_oauth_routes(fastapi_app: FastAPI) -> None:
     @fastapi_app.get("/auth/google")
+    @fastapi_app.get("/auth/google/login")
     async def google_login(request: Request):
         if not google_oauth_enabled():
             return RedirectResponse("/?auth_error=google_not_configured")

@@ -1324,3 +1324,99 @@ class StockCycleRepository:
                 )
             conn.commit()
         return deleted
+
+    # ------------------ Password Reset OTPs ------------------
+
+    def update_user_password(self, user_id: int, password_hash: str, salt: str) -> bool:
+        """Updates a user's PBKDF2 password hash and salt."""
+        now_str = _utc_str()
+        with self.db.get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                UPDATE users
+                SET password_hash = ?, salt = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (password_hash, salt, now_str, int(user_id)),
+            )
+            updated = (cur.rowcount or 0) > 0
+            conn.commit()
+            return updated
+
+    def create_password_reset_otp(
+        self,
+        user_id: int,
+        otp_hash: str,
+        expires_at: datetime,
+    ) -> None:
+        """Stores a hashed 6-digit password reset OTP and invalidates older unused ones."""
+        now_str = _utc_str()
+        exp_str = expires_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with self.db.get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE password_reset_otps SET used = TRUE WHERE user_id = ? AND used = FALSE",
+                (int(user_id),),
+            )
+            cur.execute(
+                """
+                INSERT INTO password_reset_otps (user_id, otp_hash, attempts, used, created_at, expires_at)
+                VALUES (?, ?, 0, FALSE, ?, ?)
+                """,
+                (int(user_id), otp_hash, now_str, exp_str),
+            )
+            conn.commit()
+
+    def verify_and_consume_password_reset_otp(
+        self,
+        user_id: int,
+        otp_hash: str,
+        max_attempts: int = 5,
+    ) -> Tuple[bool, Optional[str]]:
+        """Verifies the latest unused OTP for `user_id`, enforcing expiry and attempt limits."""
+        now = datetime.now(timezone.utc)
+        with self.db.get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT id, otp_hash, attempts, expires_at
+                FROM password_reset_otps
+                WHERE user_id = ? AND used = FALSE
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (int(user_id),),
+            )
+            row = cur.fetchone()
+            if not row:
+                return False, "No active OTP found. Please request a new OTP."
+
+            otp_id = int(row["id"])
+            attempts = int(row["attempts"] or 0)
+            exp_dt = _to_datetime(row["expires_at"])
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+
+            if now > exp_dt:
+                cur.execute("UPDATE password_reset_otps SET used = TRUE WHERE id = ?", (otp_id,))
+                conn.commit()
+                return False, "This OTP has expired. Please request a new OTP."
+
+            if attempts >= max_attempts:
+                cur.execute("UPDATE password_reset_otps SET used = TRUE WHERE id = ?", (otp_id,))
+                conn.commit()
+                return False, "Too many incorrect attempts. Please request a new OTP."
+
+            if str(row["otp_hash"]) != otp_hash:
+                cur.execute(
+                    "UPDATE password_reset_otps SET attempts = attempts + 1 WHERE id = ?",
+                    (otp_id,),
+                )
+                conn.commit()
+                remaining = max(0, max_attempts - (attempts + 1))
+                return False, f"Incorrect OTP. {remaining} attempt{'s' if remaining != 1 else ''} remaining."
+
+            cur.execute("UPDATE password_reset_otps SET used = TRUE WHERE id = ?", (otp_id,))
+            conn.commit()
+            return True, None

@@ -209,16 +209,47 @@ Error generating stack: `+a.message+`
     return `${m} ${parts[0].slice(2)}`;
   }
 
+  const SESSION_KEY = "sct_session_token";
+  const TRUSTED_KEY = "sct_trusted_emails";
+
+  function getSavedSessionToken() {
+    try { return window.localStorage.getItem(SESSION_KEY) || ""; } catch { return ""; }
+  }
+  function saveSessionToken(token) {
+    try {
+      if (token) window.localStorage.setItem(SESSION_KEY, token);
+    } catch { /* ignore */ }
+  }
+  function clearSavedSessionToken() {
+    try { window.localStorage.removeItem(SESSION_KEY); } catch { /* ignore */ }
+  }
+  function getTrustedEmails() {
+    try {
+      const raw = window.localStorage.getItem(TRUSTED_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch { return []; }
+  }
+  function markEmailTrusted(email) {
+    if (!email) return;
+    try {
+      const clean = String(email).trim().toLowerCase();
+      const set = new Set(getTrustedEmails().map((e) => String(e).trim().toLowerCase()));
+      set.add(clean);
+      window.localStorage.setItem(TRUSTED_KEY, JSON.stringify(Array.from(set)));
+    } catch { /* ignore */ }
+  }
+
   function startGoogleLogin() {
     try {
       if (window.top && window.top !== window) {
-        window.top.location.href = "/auth/google/login";
+        window.top.location.href = "/auth/google";
         return;
       }
     } catch {
       /* fallback */
     }
-    window.location.href = "/auth/google/login";
+    window.location.href = "/auth/google";
   }
 
   /* ── Inline SVG Icons ────────────────────────────────────────────────── */
@@ -2226,7 +2257,7 @@ Error generating stack: `+a.message+`
     );
   }
 
-  /* ── Auth Dialog (with optional Google Sign-In) ──────────────────────── */
+  /* ── Auth Dialog (Google Sign-In + Email/Password + Login OTP + Forgot Password OTP) ── */
   function AuthDialog({ mode, avatars, googleEnabled, onClose, onSwitch, onSuccess }) {
     const [identifier, setIdentifier] = useState("");
     const [password, setPassword] = useState("");
@@ -2234,12 +2265,51 @@ Error generating stack: `+a.message+`
     const [username, setUsername] = useState("");
     const [email, setEmail] = useState("");
     const [avatarId, setAvatarId] = useState((avatars && avatars[0] && avatars[0].id) || "bull_trader");
+    const [loginOtpEmail, setLoginOtpEmail] = useState(null);
+    const [loginOtpCode, setLoginOtpCode] = useState("");
+    const [resetStep, setResetStep] = useState("email");
+    const [resetEmail, setResetEmail] = useState("");
+    const [otpCode, setOtpCode] = useState("");
+    const [newPassword, setNewPassword] = useState("");
+    const [confirmPassword, setConfirmPassword] = useState("");
+    const [infoMsg, setInfoMsg] = useState(null);
     const [error, setError] = useState(null);
     const [busy, setBusy] = useState(false);
 
-    const submit = async (e) => {
+    const switchMode = (nextMode) => {
+      setError(null);
+      setInfoMsg(null);
+      setLoginOtpEmail(null);
+      setLoginOtpCode("");
+      if (nextMode === "forgot") {
+        setResetStep("email");
+        setOtpCode("");
+        setNewPassword("");
+        setConfirmPassword("");
+        if (!resetEmail && identifier.includes("@")) setResetEmail(identifier.trim());
+      }
+      onSwitch(nextMode);
+    };
+
+    const handleGoogleClick = () => {
+      setError(null);
+      if (!googleEnabled) {
+        setError("Google Sign-In is almost ready — add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in Render Environment Variables.");
+        return;
+      }
+      startGoogleLogin();
+    };
+
+    const finishAuth = (result) => {
+      if (result && result.sessionToken) saveSessionToken(result.sessionToken);
+      if (result && result.user && result.user.email) markEmailTrusted(result.user.email);
+      onSuccess(result.user);
+    };
+
+    const submitAuth = async (e) => {
       e.preventDefault();
       setError(null);
+      setInfoMsg(null);
       if (mode === "signin") {
         if (!identifier.trim()) return setError("Enter your username or email.");
         if (!password) return setError("Enter your password.");
@@ -2252,9 +2322,15 @@ Error generating stack: `+a.message+`
       setBusy(true);
       try {
         const result = mode === "signin"
-          ? await call("signin", { identifier, password })
+          ? await call("signin", { identifier, password, trustedEmails: getTrustedEmails() })
           : await call("signup", { fullName, username, email, password, avatarId });
-        onSuccess(result.user);
+        if (result && result.requiresOtp && result.email) {
+          setLoginOtpEmail(result.email);
+          setLoginOtpCode("");
+          setInfoMsg(`A 6-digit verification code has been sent to ${result.email}. Enter it below to verify this device.`);
+          return;
+        }
+        finishAuth(result);
       } catch (c) {
         setError(c.message || "Authentication failed.");
       } finally {
@@ -2262,69 +2338,243 @@ Error generating stack: `+a.message+`
       }
     };
 
+    const submitVerifyLoginOtp = async (e) => {
+      e.preventDefault();
+      setError(null);
+      if (!loginOtpCode.trim() || loginOtpCode.trim().length < 6) {
+        return setError("Enter the 6-digit verification code sent to your email.");
+      }
+      setBusy(true);
+      try {
+        const res = await call("verifyLoginOtp", {
+          email: loginOtpEmail,
+          otp: loginOtpCode.trim(),
+        });
+        finishAuth(res);
+      } catch (c) {
+        setError(c.message || "Invalid verification code.");
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const submitSendOtp = async (e) => {
+      if (e && e.preventDefault) e.preventDefault();
+      setError(null);
+      setInfoMsg(null);
+      if (!resetEmail.trim() || !resetEmail.includes("@")) {
+        return setError("Enter your registered email address.");
+      }
+      setBusy(true);
+      try {
+        await call("requestPasswordReset", { email: resetEmail.trim() });
+        setResetStep("verify");
+        setInfoMsg(`A 6-digit OTP has been sent to ${resetEmail.trim()}. Check your inbox (and spam folder).`);
+      } catch (c) {
+        setError(c.message || "Could not send OTP.");
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const submitResetPassword = async (e) => {
+      e.preventDefault();
+      setError(null);
+      setInfoMsg(null);
+      if (!otpCode.trim() || otpCode.trim().length < 6) {
+        return setError("Enter the 6-digit OTP sent to your email.");
+      }
+      if (newPassword.length < 6) {
+        return setError("Your new password needs at least 6 characters.");
+      }
+      if (newPassword !== confirmPassword) {
+        return setError("Passwords do not match.");
+      }
+      setBusy(true);
+      try {
+        const res = await call("resetPassword", {
+          email: resetEmail.trim(),
+          otp: otpCode.trim(),
+          newPassword,
+        });
+        finishAuth(res);
+      } catch (c) {
+        setError(c.message || "Could not reset password.");
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const title = loginOtpEmail
+      ? "Verify this device"
+      : mode === "signin"
+        ? "Welcome back"
+        : mode === "signup"
+          ? "Create your account"
+          : "Reset your password";
+    const subtitle = loginOtpEmail
+      ? "Once verified, this browser will remember your login automatically."
+      : mode === "signin"
+        ? "Sign in with Google or your account credentials. You'll stay signed in on this laptop."
+        : mode === "signup"
+          ? "Your stocks, watchlists, and alerts stay strictly private."
+          : resetStep === "email"
+            ? "We'll send a 6-digit OTP to your registered email address."
+            : "Enter the 6-digit OTP and choose a new password.";
+
     return h("div", { className: "auth-backdrop", onClick: onClose },
       h("div", { className: "glass auth", onClick: (e) => e.stopPropagation() },
         h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "flex-start" } },
           h("div", null,
-            h("h2", null, mode === "signin" ? "Welcome back" : "Create your account"),
-            h("p", { className: "auth-sub" }, mode === "signin" ? "Sign in to access your private watchlists." : "Your stocks, watchlists, and alerts stay strictly private.")
+            h("h2", null, title),
+            h("p", { className: "auth-sub" }, subtitle)
           ),
           h("button", { className: "icon-btn", onClick: onClose, "aria-label": "Close" }, h(IconClose, null))
         ),
 
-        googleEnabled && h("div", { style: { marginTop: 18 } },
-          h("button", { type: "button", className: "google-btn", onClick: startGoogleLogin },
+        !loginOtpEmail && mode !== "forgot" && h("div", { style: { marginTop: 18 } },
+          h("button", { type: "button", className: "google-btn", onClick: handleGoogleClick },
             h(IconGoogle, { size: 18 }),
-            "Continue with Google"
+            "Continue with Google (Gmail)"
           ),
           h("div", { style: { textAlign: "center", color: "var(--muted)", fontSize: 12, margin: "12px 0 0" } }, "or continue with email")
         ),
 
-        h("form", { className: "auth-form", onSubmit: submit },
-          mode === "signin"
-            ? h(Frag, null,
-                h("div", { className: "field" },
-                  h("label", { htmlFor: "identifier" }, "Username or email"),
-                  h("input", { id: "identifier", value: identifier, onChange: (e) => setIdentifier(e.target.value), autoComplete: "username", autoFocus: true })
-                ),
-                h("div", { className: "field" },
-                  h("label", { htmlFor: "password" }, "Password"),
-                  h("input", { id: "password", type: "password", value: password, onChange: (e) => setPassword(e.target.value), autoComplete: "current-password" })
-                )
+        loginOtpEmail
+          ? h("form", { className: "auth-form", onSubmit: submitVerifyLoginOtp },
+              h("div", { className: "field" },
+                h("label", { htmlFor: "loginOtpCode" }, "6-digit verification code"),
+                h("input", {
+                  id: "loginOtpCode",
+                  value: loginOtpCode,
+                  onChange: (e) => setLoginOtpCode(e.target.value.replace(/[^0-9]/g, "").slice(0, 6)),
+                  placeholder: "123456",
+                  inputMode: "numeric",
+                  autoFocus: true,
+                })
+              ),
+              infoMsg && h("div", { className: "notice", "data-tone": "success" }, h("span", null, infoMsg)),
+              error && h("div", { className: "notice", "data-tone": "error" }, h(IconWarning, { size: 16 }), h("span", null, error)),
+              h("button", { className: "btn", type: "submit", disabled: busy }, busy ? "Verifying…" : "Verify & Sign in"),
+              h("div", { style: { display: "flex", justifyContent: "space-between", fontSize: 13 } },
+                h("button", { type: "button", className: "btn btn-quiet", onClick: () => { setLoginOtpEmail(null); setError(null); setInfoMsg(null); }, style: { minHeight: 30, padding: "0 6px" } }, "Back to Sign in"),
+                h("button", { type: "button", className: "btn btn-quiet", onClick: (e) => void submitAuth(e), disabled: busy, style: { minHeight: 30, padding: "0 6px" } }, "Resend code")
               )
-            : h(Frag, null,
-                h("div", { className: "field" },
-                  h("label", { htmlFor: "fullName" }, "Display name"),
-                  h("input", { id: "fullName", value: fullName, onChange: (e) => setFullName(e.target.value), autoFocus: true })
-                ),
-                h("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 } },
-                  h("div", { className: "field" }, h("label", { htmlFor: "username" }, "Username"), h("input", { id: "username", value: username, onChange: (e) => setUsername(e.target.value) })),
-                  h("div", { className: "field" }, h("label", { htmlFor: "email" }, "Email"), h("input", { id: "email", type: "email", value: email, onChange: (e) => setEmail(e.target.value) }))
-                ),
-                h("div", { className: "field" },
-                  h("label", { htmlFor: "newPassword" }, "Password"),
-                  h("input", { id: "newPassword", type: "password", value: password, onChange: (e) => setPassword(e.target.value) }),
-                  h("span", { className: "hint" }, "At least 6 characters.")
-                ),
-                h("div", { className: "field" },
-                  h("label", null, "Avatar"),
-                  h("div", { className: "avatars" },
-                    (avatars || []).map((av) =>
-                      h("button", { key: av.id, type: "button", className: "avatar", "data-selected": avatarId === av.id, onClick: () => setAvatarId(av.id) },
-                        h("span", { style: { width: 10, height: 10, borderRadius: 999, background: av.color } }),
-                        av.name
-                      )
+            )
+          : mode === "forgot"
+            ? (resetStep === "email"
+                ? h("form", { className: "auth-form", onSubmit: submitSendOtp },
+                    h("div", { className: "field" },
+                      h("label", { htmlFor: "resetEmail" }, "Registered email address"),
+                      h("input", {
+                        id: "resetEmail",
+                        type: "email",
+                        value: resetEmail,
+                        onChange: (e) => setResetEmail(e.target.value),
+                        placeholder: "you@gmail.com",
+                        autoFocus: true,
+                      })
+                    ),
+                    infoMsg && h("div", { className: "notice", "data-tone": "success" }, h("span", null, infoMsg)),
+                    error && h("div", { className: "notice", "data-tone": "error" }, h(IconWarning, { size: 16 }), h("span", null, error)),
+                    h("button", { className: "btn", type: "submit", disabled: busy }, busy ? "Sending OTP…" : "Send OTP to Email")
+                  )
+                : h("form", { className: "auth-form", onSubmit: submitResetPassword },
+                    h("div", { className: "field" },
+                      h("label", { htmlFor: "otpCode" }, "6-digit OTP"),
+                      h("input", {
+                        id: "otpCode",
+                        value: otpCode,
+                        onChange: (e) => setOtpCode(e.target.value.replace(/[^0-9]/g, "").slice(0, 6)),
+                        placeholder: "123456",
+                        inputMode: "numeric",
+                        autoFocus: true,
+                      })
+                    ),
+                    h("div", { className: "field" },
+                      h("label", { htmlFor: "resetNewPass" }, "New password"),
+                      h("input", {
+                        id: "resetNewPass",
+                        type: "password",
+                        value: newPassword,
+                        onChange: (e) => setNewPassword(e.target.value),
+                        autoComplete: "new-password",
+                      })
+                    ),
+                    h("div", { className: "field" },
+                      h("label", { htmlFor: "resetConfirmPass" }, "Confirm new password"),
+                      h("input", {
+                        id: "resetConfirmPass",
+                        type: "password",
+                        value: confirmPassword,
+                        onChange: (e) => setConfirmPassword(e.target.value),
+                        autoComplete: "new-password",
+                      })
+                    ),
+                    infoMsg && h("div", { className: "notice", "data-tone": "success" }, h("span", null, infoMsg)),
+                    error && h("div", { className: "notice", "data-tone": "error" }, h(IconWarning, { size: 16 }), h("span", null, error)),
+                    h("button", { className: "btn", type: "submit", disabled: busy }, busy ? "Resetting…" : "Reset password & Sign in"),
+                    h("div", { style: { display: "flex", justifyContent: "space-between", fontSize: 13 } },
+                      h("button", { type: "button", className: "btn btn-quiet", onClick: () => setResetStep("email"), style: { minHeight: 30, padding: "0 6px" } }, "Change email"),
+                      h("button", { type: "button", className: "btn btn-quiet", onClick: () => void submitSendOtp(), disabled: busy, style: { minHeight: 30, padding: "0 6px" } }, "Resend OTP")
                     )
                   )
-                )
+              )
+            : h("form", { className: "auth-form", onSubmit: submitAuth },
+                mode === "signin"
+                  ? h(Frag, null,
+                      h("div", { className: "field" },
+                        h("label", { htmlFor: "identifier" }, "Username or email"),
+                        h("input", { id: "identifier", value: identifier, onChange: (e) => setIdentifier(e.target.value), autoComplete: "username", autoFocus: true })
+                      ),
+                      h("div", { className: "field" },
+                        h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center" } },
+                          h("label", { htmlFor: "password" }, "Password"),
+                          h("button", {
+                            type: "button",
+                            onClick: () => switchMode("forgot"),
+                            style: { border: 0, background: "none", color: "var(--accent)", fontSize: 12, fontWeight: 600, padding: 0 },
+                          }, "Forgot password?")
+                        ),
+                        h("input", { id: "password", type: "password", value: password, onChange: (e) => setPassword(e.target.value), autoComplete: "current-password" })
+                      )
+                    )
+                  : h(Frag, null,
+                      h("div", { className: "field" },
+                        h("label", { htmlFor: "fullName" }, "Display name"),
+                        h("input", { id: "fullName", value: fullName, onChange: (e) => setFullName(e.target.value), autoFocus: true })
+                      ),
+                      h("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 } },
+                        h("div", { className: "field" }, h("label", { htmlFor: "username" }, "Username"), h("input", { id: "username", value: username, onChange: (e) => setUsername(e.target.value) })),
+                        h("div", { className: "field" }, h("label", { htmlFor: "email" }, "Email"), h("input", { id: "email", type: "email", value: email, onChange: (e) => setEmail(e.target.value) }))
+                      ),
+                      h("div", { className: "field" },
+                        h("label", { htmlFor: "newPassword" }, "Password"),
+                        h("input", { id: "newPassword", type: "password", value: password, onChange: (e) => setPassword(e.target.value) }),
+                        h("span", { className: "hint" }, "At least 6 characters.")
+                      ),
+                      h("div", { className: "field" },
+                        h("label", null, "Avatar"),
+                        h("div", { className: "avatars" },
+                          (avatars || []).map((av) =>
+                            h("button", { key: av.id, type: "button", className: "avatar", "data-selected": avatarId === av.id, onClick: () => setAvatarId(av.id) },
+                              h("span", { style: { width: 10, height: 10, borderRadius: 999, background: av.color } }),
+                              av.name
+                            )
+                          )
+                        )
+                      )
+                    ),
+                error && h("div", { className: "notice", "data-tone": "error" }, h(IconWarning, { size: 16 }), h("span", null, error)),
+                h("button", { className: "btn", type: "submit", disabled: busy }, busy ? "Working…" : mode === "signin" ? "Sign in" : "Create account")
               ),
-          error && h("div", { className: "notice", "data-tone": "error" }, h(IconWarning, { size: 16 }), h("span", null, error)),
-          h("button", { className: "btn", type: "submit", disabled: busy }, busy ? "Working…" : mode === "signin" ? "Sign in" : "Create account")
-        ),
 
-        h("div", { className: "auth-switch" },
-          mode === "signin" ? "New here?" : "Already have an account?",
-          h("button", { onClick: () => onSwitch(mode === "signin" ? "signup" : "signin") }, mode === "signin" ? "Create an account" : "Sign in")
+        !loginOtpEmail && h("div", { className: "auth-switch" },
+          mode === "forgot"
+            ? h(Frag, null, "Remembered your password?", h("button", { onClick: () => switchMode("signin") }, "Back to Sign in"))
+            : mode === "signin"
+              ? h(Frag, null, "New here?", h("button", { onClick: () => switchMode("signup") }, "Create an account"))
+              : h(Frag, null, "Already have an account?", h("button", { onClick: () => switchMode("signin") }, "Sign in"))
         )
       )
     );
@@ -2332,11 +2582,16 @@ Error generating stack: `+a.message+`
 
   /* ── Landing Screen ──────────────────────────────────────────────────── */
   function Landing({ demoEnabled, googleEnabled, onSignIn, onSignUp, onDemo }) {
+    const onGoogleHero = () => {
+      if (googleEnabled) startGoogleLogin();
+      else onSignIn();
+    };
+
     return h("div", { className: "landing" },
       h("header", { className: "landing-nav" },
         h("div", { className: "rail-brand" }, h(Logo, { size: 32 }), h("div", { className: "rail-name" }, "Stock Cycle Tracker")),
-        h("div", { style: { display: "flex", gap: 8, alignItems: "center" } },
-          googleEnabled && h("button", { className: "btn btn-ghost", onClick: startGoogleLogin }, h(IconGoogle, { size: 16 }), "Google Sign-In"),
+        h("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
+          h("button", { className: "btn btn-ghost", onClick: onGoogleHero }, h(IconGoogle, { size: 16 }), "Continue with Google"),
           h("button", { className: "btn btn-quiet", onClick: onSignIn }, "Sign in"),
           h("button", { className: "btn", onClick: onSignUp }, "Create account")
         )
@@ -2347,10 +2602,8 @@ Error generating stack: `+a.message+`
           h("h1", null, "Track NSE & BSE annual cycles with precision."),
           h("p", null, "Compare every stock against its historical reference day high and low, monitor days since last reference-high touch, and inspect 20/50 DMA and valuation charts."),
           h("div", { className: "hero-actions" },
-            googleEnabled
-              ? h("button", { className: "btn", onClick: startGoogleLogin }, h(IconGoogle, { size: 16 }), "Continue with Google")
-              : h("button", { className: "btn", onClick: demoEnabled ? onDemo : onSignIn }, demoEnabled ? "Explore the demo" : "Sign in", h(IconArrowRight, { size: 16 })),
-            h("button", { className: "btn btn-ghost", onClick: onSignUp }, "Create account")
+            h("button", { className: "btn", onClick: onGoogleHero }, h(IconGoogle, { size: 16 }), "Continue with Google"),
+            h("button", { className: "btn btn-ghost", onClick: onSignIn }, "Sign in with email")
           ),
           h("div", { className: "hero-facts" },
             h("span", { className: "hero-fact" }, h(IconHistory, { size: 15 }), "Annual recurrence & LD touch tracking"),
@@ -2494,8 +2747,17 @@ Error generating stack: `+a.message+`
     const [authOpen, setAuthOpen] = useState(null);
 
     const loadBoot = () => {
-      call("bootstrap")
-        .then(setBoot)
+      const savedToken = getSavedSessionToken();
+      call("bootstrap", savedToken ? { sessionToken: savedToken } : {})
+        .then((res) => {
+          if (res && res.user) {
+            if (res.sessionToken) saveSessionToken(res.sessionToken);
+            if (res.user.email) markEmailTrusted(res.user.email);
+          } else if (savedToken) {
+            clearSavedSessionToken();
+          }
+          setBoot(res);
+        })
         .catch((error) => setBootError(error.message || "Startup error."));
     };
 
@@ -2546,8 +2808,9 @@ Error generating stack: `+a.message+`
       initialWatchlists: boot.watchlists || [],
       initialWatchlistId: boot.activeWatchlistId || null,
       onSignOut: async () => {
+        clearSavedSessionToken();
         await call("signout");
-        setBoot({ ...boot, user: null, watchlists: [], activeWatchlistId: null });
+        setBoot({ ...boot, user: null, sessionToken: null, watchlists: [], activeWatchlistId: null });
       },
     });
   }

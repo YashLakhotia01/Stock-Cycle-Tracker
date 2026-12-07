@@ -109,13 +109,30 @@ def _parse_date(raw: str) -> Optional[date]:
 
 
 def _handle_bootstrap(session: rio.Session, payload: dict[str, Any]) -> dict[str, Any]:
-    user = current_user(session)
-    container = ServiceContainer.get()
-
     from stock_cycle_tracker.ui.demo_flag import demo_login_enabled
+    from stock_cycle_tracker.ui.session_auth import (
+        session_token,
+        store_session_token,
+        user_for_token,
+    )
+
+    container = ServiceContainer.get()
+    active_token = session_token(session)
+    user = user_for_token(active_token) if active_token else None
+
+    # Restore persistent login from browser localStorage token if Rio cookie was cleared/cold-started
+    if user is None:
+        saved_token = str(payload.get("sessionToken") or "").strip()
+        if saved_token:
+            restored = user_for_token(saved_token)
+            if restored is not None:
+                store_session_token(session, saved_token)
+                active_token = saved_token
+                user = restored
 
     result: dict[str, Any] = {
         "user": _user_to_dict(user) if user else None,
+        "sessionToken": active_token if user is not None else None,
         "demoEnabled": demo_login_enabled(),
         "googleEnabled": google_oauth_enabled(),
         "avatars": [
@@ -161,9 +178,35 @@ def _handle_signin(session: rio.Session, payload: dict[str, Any]) -> dict[str, A
     if user is None:
         raise ValueError("Those details did not match an account.")
 
+    # If SMTP is configured and this browser hasn't verified this email yet, require 6-digit email OTP
+    trusted_emails = payload.get("trustedEmails") or []
+    is_trusted = isinstance(trusted_emails, list) and user.email.lower() in {
+        str(e).strip().lower() for e in trusted_emails
+    }
+    if container.auth_service.smtp_configured() and not is_trusted:
+        ok, otp_err = container.auth_service.send_login_verification_otp(user)
+        if not ok:
+            raise ValueError(otp_err or "Could not send verification code.")
+        return {"requiresOtp": True, "email": user.email}
+
     token = create_session(user)
     store_session_token(session, token)
-    return {"user": _user_to_dict(user)}
+    return {"user": _user_to_dict(user), "sessionToken": token}
+
+
+def _handle_verify_login_otp(session: rio.Session, payload: dict[str, Any]) -> dict[str, Any]:
+    from stock_cycle_tracker.ui.session_auth import create_session, store_session_token
+
+    email = str(payload.get("email", "")).strip()
+    otp = str(payload.get("otp", "")).strip()
+    container = ServiceContainer.get()
+    user, error = container.auth_service.verify_login_otp(email, otp)
+    if error or user is None:
+        raise ValueError(error or "Invalid verification code.")
+
+    token = create_session(user)
+    store_session_token(session, token)
+    return {"user": _user_to_dict(user), "sessionToken": token}
 
 
 def _handle_signup(session: rio.Session, payload: dict[str, Any]) -> dict[str, Any]:
@@ -184,7 +227,7 @@ def _handle_signup(session: rio.Session, payload: dict[str, Any]) -> dict[str, A
 
     token = create_session(user)
     store_session_token(session, token)
-    return {"user": _user_to_dict(user)}
+    return {"user": _user_to_dict(user), "sessionToken": token}
 
 
 def _handle_demo_login(session: rio.Session, payload: dict[str, Any]) -> dict[str, Any]:
@@ -201,7 +244,7 @@ def _handle_demo_login(session: rio.Session, payload: dict[str, Any]) -> dict[st
 
     token = create_session(user)
     store_session_token(session, token)
-    return {"user": _user_to_dict(user)}
+    return {"user": _user_to_dict(user), "sessionToken": token}
 
 
 def _handle_signout(session: rio.Session, payload: dict[str, Any]) -> dict[str, Any]:
@@ -214,6 +257,32 @@ def _handle_signout(session: rio.Session, payload: dict[str, Any]) -> dict[str, 
     destroy_session(session_token(session))
     clear_session_token(session)
     return {"ok": True}
+
+
+def _handle_request_password_reset(session: rio.Session, payload: dict[str, Any]) -> dict[str, Any]:
+    email = str(payload.get("email", "")).strip()
+    container = ServiceContainer.get()
+    ok, error = container.auth_service.request_password_reset_otp(email)
+    if not ok:
+        raise ValueError(error or "Could not send OTP.")
+    return {"ok": True, "email": email.lower()}
+
+
+def _handle_reset_password(session: rio.Session, payload: dict[str, Any]) -> dict[str, Any]:
+    from stock_cycle_tracker.ui.session_auth import create_session, store_session_token
+
+    email = str(payload.get("email", "")).strip()
+    otp = str(payload.get("otp", "")).strip()
+    new_password = str(payload.get("newPassword", ""))
+
+    container = ServiceContainer.get()
+    user, error = container.auth_service.reset_password_with_otp(email, otp, new_password)
+    if error or user is None:
+        raise ValueError(error or "Could not reset password.")
+
+    token = create_session(user)
+    store_session_token(session, token)
+    return {"user": _user_to_dict(user), "sessionToken": token}
 
 
 def _handle_watchlists(session: rio.Session, payload: dict[str, Any]) -> dict[str, Any]:
@@ -644,9 +713,12 @@ def _handle_search_stocks(session: rio.Session, payload: dict[str, Any]) -> dict
 _HANDLERS: dict[str, Callable[[rio.Session, dict[str, Any]], dict[str, Any]]] = {
     "bootstrap": _handle_bootstrap,
     "signin": _handle_signin,
+    "verifyLoginOtp": _handle_verify_login_otp,
     "signup": _handle_signup,
     "demoLogin": _handle_demo_login,
     "signout": _handle_signout,
+    "requestPasswordReset": _handle_request_password_reset,
+    "resetPassword": _handle_reset_password,
     "watchlists": _handle_watchlists,
     "createWatchlist": _handle_create_watchlist,
     "renameWatchlist": _handle_rename_watchlist,
