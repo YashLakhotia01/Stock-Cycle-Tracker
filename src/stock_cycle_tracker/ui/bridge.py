@@ -539,6 +539,7 @@ def _handle_chart(session: rio.Session, payload: dict[str, Any]) -> dict[str, An
                 "volume": bar.volume,
                 "dma20": None,
                 "dma50": None,
+                "dma200": None,
             }
             for bar in ohlc
         ]

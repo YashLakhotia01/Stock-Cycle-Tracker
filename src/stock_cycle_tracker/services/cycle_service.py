@@ -754,7 +754,7 @@ class CycleService:
         visible_start: date,
         visible_end: date,
     ) -> List[Dict[str, Any]]:
-        """Computes exact 20-DMA and 50-DMA on extended bars, then slices to the visible window."""
+        """Computes exact 20-DMA, 50-DMA, and 200-DMA on extended bars, then slices to the visible window."""
         ordered = sorted(all_bars, key=lambda b: b.date)
         closes = [float(b.close) for b in ordered]
         out: List[Dict[str, Any]] = []
@@ -764,6 +764,7 @@ class CycleService:
                 continue
             dma20 = round(sum(closes[idx - 19 : idx + 1]) / 20.0, 2) if idx >= 19 else None
             dma50 = round(sum(closes[idx - 49 : idx + 1]) / 50.0, 2) if idx >= 49 else None
+            dma200 = round(sum(closes[idx - 199 : idx + 1]) / 200.0, 2) if idx >= 199 else None
             out.append(
                 {
                     "date": bar.date.isoformat(),
@@ -774,6 +775,7 @@ class CycleService:
                     "volume": int(bar.volume or 0),
                     "dma20": dma20,
                     "dma50": dma50,
+                    "dma200": dma200,
                 }
             )
         return out
@@ -1061,8 +1063,8 @@ class CycleService:
 
         end_date = date.today()
         start_date = end_date - timedelta(days=lookback_days)
-        # Fetch 90 extra calendar days (~60 trading days) so 20 DMA and 50 DMA start cleanly at Day 1
-        dma_fetch_start = start_date - timedelta(days=90)
+        # Fetch 310 extra calendar days (~205 trading days) so 20, 50, and 200 DMA start cleanly at Day 1
+        dma_fetch_start = start_date - timedelta(days=310)
         ohlc = list(self.repo.get_cached_ohlc(stock.symbol, dma_fetch_start, end_date))
 
         needs_provider_fetch = False
@@ -1070,10 +1072,10 @@ class CycleService:
             needs_provider_fetch = True
         else:
             earliest_cached = ohlc[0].date
-            if earliest_cached > dma_fetch_start + timedelta(days=20):
+            if earliest_cached > dma_fetch_start + timedelta(days=25):
                 needs_provider_fetch = True
             else:
-                expected_min_bars = max(5, int((lookback_days + 90) * 0.40))
+                expected_min_bars = max(5, int((lookback_days + 310) * 0.40))
                 if len(ohlc) < expected_min_bars:
                     needs_provider_fetch = True
 

@@ -211,6 +211,38 @@ Error generating stack: `+a.message+`
 
   const SESSION_KEY = "sct_session_token";
   const TRUSTED_KEY = "sct_trusted_emails";
+  const FILTERS_KEY = "sct_dash_filters_v1";
+  const DEFAULT_FILTERS = {
+    query: "",
+    bucket: "ALL",
+    exchange: "ALL",
+    sortKey: "symbol",
+    sortDir: "asc",
+  };
+
+  function loadSavedFilters() {
+    try {
+      const raw = window.localStorage.getItem(FILTERS_KEY);
+      if (!raw) return { ...DEFAULT_FILTERS };
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return { ...DEFAULT_FILTERS };
+      return {
+        query: typeof parsed.query === "string" ? parsed.query : "",
+        bucket: typeof parsed.bucket === "string" && parsed.bucket ? parsed.bucket : "ALL",
+        exchange: typeof parsed.exchange === "string" && parsed.exchange ? parsed.exchange : "ALL",
+        sortKey: typeof parsed.sortKey === "string" && parsed.sortKey ? parsed.sortKey : "symbol",
+        sortDir: parsed.sortDir === "desc" ? "desc" : "asc",
+      };
+    } catch {
+      return { ...DEFAULT_FILTERS };
+    }
+  }
+
+  function saveFilters(next) {
+    try {
+      window.localStorage.setItem(FILTERS_KEY, JSON.stringify(next));
+    } catch { /* ignore */ }
+  }
 
   function getSavedSessionToken() {
     try { return window.localStorage.getItem(SESSION_KEY) || ""; } catch { return ""; }
@@ -645,27 +677,52 @@ Error generating stack: `+a.message+`
   /* ── Dashboard Screen ────────────────────────────────────────────────── */
   const DASH_COLS = "36px 1.5fr 0.44fr 0.88fr 0.88fr 0.82fr 0.82fr 1.02fr 0.8fr 1.02fr 0.62fr 0.6fr";
 
-  function Dashboard({ watchlists, activeWatchlistId, onSelectWatchlist, onWatchlistsChange, onOpenChart, onGo }) {
-    const [analyses, setAnalyses] = useState(null);
+  function Dashboard({
+    watchlists,
+    activeWatchlistId,
+    onSelectWatchlist,
+    onWatchlistsChange,
+    onOpenChart,
+    onGo,
+    filters,
+    onFiltersChange,
+    cachedAnalyses,
+    onCacheAnalyses,
+  }) {
+    const [analyses, setAnalyses] = useState(() => (cachedAnalyses !== undefined ? cachedAnalyses : null));
     const [error, setError] = useState(null);
     const [refreshing, setRefreshing] = useState(false);
     const [deleting, setDeleting] = useState(false);
-    const [query, setQuery] = useState("");
-    const [bucket, setBucket] = useState("ALL");
-    const [exchange, setExchange] = useState("ALL");
-    const [sortKey, setSortKey] = useState("symbol");
-    const [sortDir, setSortDir] = useState("asc");
+    const query = filters.query;
+    const bucket = filters.bucket;
+    const exchange = filters.exchange;
+    const sortKey = filters.sortKey;
+    const sortDir = filters.sortDir;
+    const setQuery = (v) => onFiltersChange((f) => ({ ...f, query: typeof v === "function" ? v(f.query) : v }));
+    const setBucket = (v) => onFiltersChange((f) => ({ ...f, bucket: typeof v === "function" ? v(f.bucket) : v }));
+    const setExchange = (v) => onFiltersChange((f) => ({ ...f, exchange: typeof v === "function" ? v(f.exchange) : v }));
+    const setSortKey = (v) => onFiltersChange((f) => ({ ...f, sortKey: typeof v === "function" ? v(f.sortKey) : v }));
+    const setSortDir = (v) => onFiltersChange((f) => ({ ...f, sortDir: typeof v === "function" ? v(f.sortDir) : v }));
     const [visibleLimit, setVisibleLimit] = useState(250);
     const [editingRow, setEditingRow] = useState(null);
     const [selectedIds, setSelectedIds] = useState(() => new Set());
     const [toast, setToast] = useState(null);
     const selectAllRef = useRef(null);
 
+    const setAnalysesAndCache = (nextOrUpdater, wlId = activeWatchlistId) => {
+      setAnalyses((prev) => {
+        const next = typeof nextOrUpdater === "function" ? nextOrUpdater(prev) : nextOrUpdater;
+        if (next !== null) onCacheAnalyses(wlId, next);
+        return next;
+      });
+    };
+
     const load = async (refresh = false, wlId = activeWatchlistId) => {
       setRefreshing(refresh);
       try {
         const result = await call("dashboard", { refresh, watchlistId: wlId });
-        setAnalyses(result.analyses || []);
+        const list = result.analyses || [];
+        setAnalysesAndCache(list, wlId);
         if (result.watchlists) onWatchlistsChange(result.watchlists, wlId);
         setError(null);
       } catch (caught) {
@@ -678,6 +735,9 @@ Error generating stack: `+a.message+`
     useEffect(() => {
       setVisibleLimit(250);
       setSelectedIds(new Set());
+      if (cachedAnalyses !== undefined) {
+        setAnalyses(cachedAnalyses);
+      }
       void load(false, activeWatchlistId);
     }, [activeWatchlistId]);
 
@@ -798,14 +858,14 @@ Error generating stack: `+a.message+`
       try {
         if (isClearingAll) {
           const res = await call("clearWatchlist", { watchlistId: activeWatchlistId });
-          setAnalyses([]);
+          setAnalysesAndCache([]);
           setSelectedIds(new Set());
           setToast(`Cleared ${Number(res.deleted || count).toLocaleString("en-IN")} cycles from this watchlist. Ready for your new Excel upload.`);
         } else {
           const idsArr = Array.from(selectedIds);
           const res = await call("bulkDeleteCycles", { ids: idsArr });
           const removedSet = new Set(idsArr);
-          setAnalyses((prev) => (prev || []).filter((r) => !removedSet.has(r.cycleId)));
+          setAnalysesAndCache((prev) => (prev || []).filter((r) => !removedSet.has(r.cycleId)));
           setSelectedIds(new Set());
           setToast(`Deleted ${Number(res.deleted || count).toLocaleString("en-IN")} selected cycles.`);
         }
@@ -967,6 +1027,9 @@ Error generating stack: `+a.message+`
               h("option", { value: "ALL" }, "All buckets"),
               h("option", { value: "UPSIDE" }, "All upside"),
               h("option", { value: "DOWNSIDE" }, "All downside"),
+              bucket !== "ALL" && bucket !== "UPSIDE" && bucket !== "DOWNSIDE" && !buckets.includes(bucket)
+                ? h("option", { key: bucket, value: bucket }, bucket)
+                : null,
               buckets.map((name) => h("option", { key: name, value: name }, name))
             )
           ),
@@ -1136,7 +1199,7 @@ Error generating stack: `+a.message+`
         onSaved: (res) => {
           setEditingRow(null);
           if (res.analysis) {
-            setAnalyses((prev) =>
+            setAnalysesAndCache((prev) =>
               (prev || []).map((r) => (r.cycleId === res.id ? res.analysis : r))
             );
           } else {
@@ -1147,7 +1210,7 @@ Error generating stack: `+a.message+`
         },
         onDeleted: (deletedId) => {
           setEditingRow(null);
-          setAnalyses((prev) => (prev || []).filter((r) => r.cycleId !== deletedId));
+          setAnalysesAndCache((prev) => (prev || []).filter((r) => r.cycleId !== deletedId));
           setSelectedIds((prev) => {
             const next = new Set(prev);
             next.delete(deletedId);
@@ -1171,6 +1234,7 @@ Error generating stack: `+a.message+`
     const [selected, setSelected] = useState(0);
     const [showDma20, setShowDma20] = useState(true);
     const [showDma50, setShowDma50] = useState(true);
+    const [showDma200, setShowDma200] = useState(true);
     const [showRefHigh, setShowRefHigh] = useState(true);
     const [showRefLow, setShowRefLow] = useState(true);
     const [showVol, setShowVol] = useState(true);
@@ -1219,6 +1283,7 @@ Error generating stack: `+a.message+`
         vals.push(b.close);
         if (showDma20 && b.dma20) vals.push(b.dma20);
         if (showDma50 && b.dma50) vals.push(b.dma50);
+        if (showDma200 && b.dma200) vals.push(b.dma200);
       }
       if (showRefHigh && refHigh && refHigh > 0) vals.push(refHigh);
       if (showRefLow && refLow && refLow > 0) vals.push(refLow);
@@ -1251,6 +1316,7 @@ Error generating stack: `+a.message+`
       const areaPath = `${pricePath} L${x(bars.length - 1).toFixed(1)},${plotBottom} L${padLeft},${plotBottom} Z`;
       const dma20Path = showDma20 ? buildLine((b) => b.dma20) : "";
       const dma50Path = showDma50 ? buildLine((b) => b.dma50) : "";
+      const dma200Path = showDma200 ? buildLine((b) => b.dma200) : "";
 
       const maxVol = Math.max(1, ...bars.map((b) => b.volume || 0));
       const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => {
@@ -1267,12 +1333,12 @@ Error generating stack: `+a.message+`
 
       return {
         width, height, padLeft, padRight, padTop, padBottom, plotBottom, volBandH,
-        bars, x, y, pricePath, areaPath, dma20Path, dma50Path,
+        bars, x, y, pricePath, areaPath, dma20Path, dma50Path, dma200Path,
         refHigh: refHigh && refHigh > 0 ? refHigh : null,
         refLow: refLow && refLow > 0 ? refLow : null,
         maxVol, ticks, xTicks,
       };
-    }, [data, selected, showDma20, showDma50, showRefHigh, showRefLow, showVol]);
+    }, [data, selected, showDma20, showDma50, showDma200, showRefHigh, showRefLow, showVol]);
 
     const ratioGeom = useMemo(() => {
       if (chartTab === "price") return null;
@@ -1427,18 +1493,24 @@ Error generating stack: `+a.message+`
         /* Screener-style Overlay Toggles */
         chartTab === "price"
           ? h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 } },
+              h("span", { className: "pill-toggle", "data-on": true, style: { cursor: "default" } },
+                h("span", { className: "pill-swatch", style: { background: "#3b82f6" } }), "Price"
+              ),
               h("button", { className: "pill-toggle", "data-on": showDma20, onClick: () => setShowDma20((v) => !v) },
-                h("span", { className: "pill-swatch", style: { background: "#38bdf8" } }), "20 DMA"
+                h("span", { className: "pill-swatch", style: { background: "#eab308" } }), "20 DMA"
               ),
               h("button", { className: "pill-toggle", "data-on": showDma50, onClick: () => setShowDma50((v) => !v) },
-                h("span", { className: "pill-swatch", style: { background: "#c084fc" } }), "50 DMA"
+                h("span", { className: "pill-swatch", style: { background: "#14b8a6" } }), "50 DMA"
+              ),
+              h("button", { className: "pill-toggle", "data-on": showDma200, onClick: () => setShowDma200((v) => !v) },
+                h("span", { className: "pill-swatch", style: { background: "#f43f5e" } }), "200 DMA"
               ),
               h("button", { className: "pill-toggle", "data-on": showRefHigh, onClick: () => setShowRefHigh((v) => !v) },
-                h("span", { className: "pill-swatch", style: { background: "#f4ba87" } }),
+                h("span", { className: "pill-swatch", style: { background: "#fb923c" } }),
                 active ? `Ref High ₹${active.referenceHigh}` : "Ref High"
               ),
               h("button", { className: "pill-toggle", "data-on": showRefLow, onClick: () => setShowRefLow((v) => !v) },
-                h("span", { className: "pill-swatch", style: { background: "#34d399" } }),
+                h("span", { className: "pill-swatch", style: { background: "#22c55e" } }),
                 active ? `Ref Low ₹${active.referenceLow}` : "Ref Low"
               ),
               h("button", { className: "pill-toggle", "data-on": showVol, onClick: () => setShowVol((v) => !v) },
@@ -1462,13 +1534,14 @@ Error generating stack: `+a.message+`
             hoveredBar
               ? h(Frag, null,
                   h("strong", { style: { color: "var(--ink)" } }, formatIsoShort(hoveredBar.date)),
-                  h("span", null, `Close ₹${formatIN(hoveredBar.close)}`),
+                  h("span", { style: { color: "#3b82f6", fontWeight: 600 } }, `Close ₹${formatIN(hoveredBar.close)}`),
                   h("span", { style: { color: "var(--muted)" } }, `H ₹${formatIN(hoveredBar.high)} · L ₹${formatIN(hoveredBar.low)}`),
-                  hoveredBar.dma20 && h("span", { style: { color: "#38bdf8" } }, `20 DMA ₹${formatIN(hoveredBar.dma20)}`),
-                  hoveredBar.dma50 && h("span", { style: { color: "#c084fc" } }, `50 DMA ₹${formatIN(hoveredBar.dma50)}`),
+                  hoveredBar.dma20 && h("span", { style: { color: "#eab308" } }, `20 DMA ₹${formatIN(hoveredBar.dma20)}`),
+                  hoveredBar.dma50 && h("span", { style: { color: "#14b8a6" } }, `50 DMA ₹${formatIN(hoveredBar.dma50)}`),
+                  hoveredBar.dma200 && h("span", { style: { color: "#f43f5e" } }, `200 DMA ₹${formatIN(hoveredBar.dma200)}`),
                   h("span", { style: { color: "var(--muted)" } }, `Vol ${formatVol(hoveredBar.volume)}`)
                 )
-              : h("span", { style: { color: "var(--muted)" } }, "Hover over the chart to inspect daily price, 20 DMA, 50 DMA & volume.")
+              : h("span", { style: { color: "var(--muted)" } }, "Hover over the chart to inspect daily price, 20 / 50 / 200 DMA & volume.")
           ),
 
           chartTab !== "price" && ratioGeom && h("div", { className: "hover-readout num" },
@@ -1502,8 +1575,8 @@ Error generating stack: `+a.message+`
                 },
                   h("defs", null,
                     h("linearGradient", { id: "priceFill", x1: "0", y1: "0", x2: "0", y2: "1" },
-                      h("stop", { offset: "0%", stopColor: "var(--accent)", stopOpacity: "0.22" }),
-                      h("stop", { offset: "100%", stopColor: "var(--accent)", stopOpacity: "0" })
+                      h("stop", { offset: "0%", stopColor: "#3b82f6", stopOpacity: "0.20" }),
+                      h("stop", { offset: "100%", stopColor: "#3b82f6", stopOpacity: "0" })
                     )
                   ),
                   /* Gridlines + Y-axis labels */
@@ -1554,20 +1627,27 @@ Error generating stack: `+a.message+`
                   }),
                   /* Price Area + Line */
                   h("path", { d: priceGeom.areaPath, fill: "url(#priceFill)" }),
-                  h("path", { d: priceGeom.pricePath, fill: "none", stroke: "var(--accent)", strokeWidth: 2, strokeLinejoin: "round" }),
-                  /* 20 DMA & 50 DMA Lines */
+                  h("path", { d: priceGeom.pricePath, fill: "none", stroke: "#3b82f6", strokeWidth: 2.1, strokeLinejoin: "round" }),
+                  /* 20 DMA, 50 DMA & 200 DMA Lines */
                   showDma20 && priceGeom.dma20Path && h("path", {
                     d: priceGeom.dma20Path,
                     fill: "none",
-                    stroke: "#38bdf8",
+                    stroke: "#eab308",
                     strokeWidth: 1.5,
                     strokeLinejoin: "round",
                   }),
                   showDma50 && priceGeom.dma50Path && h("path", {
                     d: priceGeom.dma50Path,
                     fill: "none",
-                    stroke: "#c084fc",
+                    stroke: "#14b8a6",
                     strokeWidth: 1.5,
+                    strokeLinejoin: "round",
+                  }),
+                  showDma200 && priceGeom.dma200Path && h("path", {
+                    d: priceGeom.dma200Path,
+                    fill: "none",
+                    stroke: "#f43f5e",
+                    strokeWidth: 1.6,
                     strokeLinejoin: "round",
                   }),
                   /* Reference High Horizontal Rule */
@@ -1577,7 +1657,7 @@ Error generating stack: `+a.message+`
                       x2: priceGeom.width - priceGeom.padRight,
                       y1: priceGeom.y(priceGeom.refHigh),
                       y2: priceGeom.y(priceGeom.refHigh),
-                      stroke: "#f4ba87",
+                      stroke: "#fb923c",
                       strokeWidth: 1.4,
                       strokeDasharray: "6 4",
                     }),
@@ -1585,7 +1665,7 @@ Error generating stack: `+a.message+`
                       x: priceGeom.width - priceGeom.padRight,
                       y: priceGeom.y(priceGeom.refHigh) - 5,
                       textAnchor: "end",
-                      fill: "#f4ba87",
+                      fill: "#fb923c",
                       fontSize: 11,
                       fontWeight: 600,
                     }, `Ref High ₹${active.referenceHigh}`)
@@ -1597,7 +1677,7 @@ Error generating stack: `+a.message+`
                       x2: priceGeom.width - priceGeom.padRight,
                       y1: priceGeom.y(priceGeom.refLow),
                       y2: priceGeom.y(priceGeom.refLow),
-                      stroke: "#34d399",
+                      stroke: "#22c55e",
                       strokeWidth: 1.4,
                       strokeDasharray: "4 4",
                     }),
@@ -1605,7 +1685,7 @@ Error generating stack: `+a.message+`
                       x: priceGeom.width - priceGeom.padRight,
                       y: priceGeom.y(priceGeom.refLow) + 13,
                       textAnchor: "end",
-                      fill: "#34d399",
+                      fill: "#22c55e",
                       fontSize: 11,
                       fontWeight: 600,
                     }, `Ref Low ₹${active.referenceLow}`)
@@ -1625,7 +1705,7 @@ Error generating stack: `+a.message+`
                       cx: priceGeom.x(hoverIdx),
                       cy: priceGeom.y(hoveredBar.close),
                       r: 4.5,
-                      fill: "var(--accent)",
+                      fill: "#3b82f6",
                       stroke: "var(--paper)",
                       strokeWidth: 2,
                     })
@@ -2650,6 +2730,20 @@ Error generating stack: `+a.message+`
     const [activeWatchlistId, setActiveWatchlistId] = useState(
       initialWatchlistId || (initialWatchlists && initialWatchlists[0] ? initialWatchlists[0].id : null)
     );
+    const [dashFilters, setDashFiltersState] = useState(() => loadSavedFilters());
+    const setDashFilters = (updater) => {
+      setDashFiltersState((prev) => {
+        const next = typeof updater === "function" ? updater(prev) : updater;
+        saveFilters(next);
+        return next;
+      });
+    };
+    const [analysesCache, setAnalysesCache] = useState({});
+    const cacheKey = String(activeWatchlistId ?? "default");
+    const handleCacheAnalyses = (wlId, rows) => {
+      const k = String(wlId ?? "default");
+      setAnalysesCache((prev) => ({ ...prev, [k]: rows }));
+    };
 
     useEffect(() => {
       document.documentElement.setAttribute("data-theme", light ? "light" : "dark");
@@ -2714,6 +2808,10 @@ Error generating stack: `+a.message+`
               onWatchlistsChange: handleWatchlistsChange,
               onOpenChart: (s) => go("chart", s),
               onGo: go,
+              filters: dashFilters,
+              onFiltersChange: setDashFilters,
+              cachedAnalyses: analysesCache[cacheKey],
+              onCacheAnalyses: handleCacheAnalyses,
             }),
             page === "cycles" && h(Cycles, {
               watchlists,

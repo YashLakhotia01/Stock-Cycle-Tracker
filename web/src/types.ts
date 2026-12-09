@@ -101,6 +101,7 @@ export type Bar = {
   volume: number;
   dma20?: number | null;
   dma50?: number | null;
+  dma200?: number | null;
 };
 
 export type ValuationPoint = {
